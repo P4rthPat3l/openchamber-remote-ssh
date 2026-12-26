@@ -1,0 +1,130 @@
+# Remote SSH for OpenChamber
+
+An OpenChamber extension that adds an SSH terminal and file browser to the right-hand panel. Save a server once, then run commands and manage files on it over the same connection.
+
+![Servers, a terminal and files in the right-hand panel](docs/images/overview.png)
+
+## Requirements
+
+- OpenChamber 2.12.0 or later
+- Linux
+- `libsecret-tools` to save passwords and passphrases: `sudo apt install libsecret-tools`. Without it, the password or passphrase is asked for on each connection.
+
+## Install
+
+1. Run `bun install` and `bun run build` in this folder.
+2. In OpenChamber, open Settings, then Extensions, and add this folder.
+3. Allow the local service when asked. It makes the SSH connections and runs on the computer that runs OpenChamber.
+
+## What it does
+
+| Area | What you can do |
+| --- | --- |
+| Servers | Add, edit, group and remove saved servers. Hosts from `~/.ssh/config` are suggested while you type. A server can be shown in one project or in All projects. |
+| Connection test | Test the host, sign-in and key from the form, and pick a remote folder, before saving. A new host asks you to trust its fingerprint before any password is sent. |
+| Terminal | Open a full interactive shell in the server's folder. It keeps running when you leave the panel or reload the window. |
+| Files | Browse folders, read text files, rename, create folders and delete. Hidden files are listed, folders first. |
+| Transfers | Upload files by button or drag and drop. Download asks where to save, starting in Downloads or the last folder used. |
+
+## Use
+
+### Add a server
+
+1. Press Add server, or the `+` on a group.
+2. Type a host. Matching hosts from `~/.ssh/config` appear. Choosing one fills in the host, port, user and key.
+3. Choose Private key or Password. A key kept outside `~/.ssh` is typed as a path. The passphrase field appears only when the key has one.
+4. Press Test connection to check the values without saving. Compare a new host's fingerprint, then press Trust and test. Saving after a trusted test keeps that fingerprint.
+5. Press the folder button beside Folder on the server to pick a folder. It lists only folders, with Up, Home and Use this folder.
+6. Press Save or Save and connect. On the first connection without a test, compare the fingerprint with your hosting provider's and press Trust and connect. Tick Save password to keep the password or passphrase in the system keyring.
+
+Mistakes are checked when you press Save and shown under each field.
+
+![Test connection and the Choose a folder window in the Add server form](docs/images/connection.png)
+
+### Terminal
+
+- The terminal is a full shell. `sudo`, `vim`, `htop`, Tab, Esc and Ctrl+C go to the server.
+- It opens in the server's folder. If that folder is gone, it opens in the home folder.
+- It keeps running when you go back to the server list, switch panels or reload the window. Coming back shows the last output again, up to 10,000 lines.
+- A second OpenChamber window shows the same terminal. Its size follows the window you last typed or clicked in.
+- Ctrl+Shift+C copies selected text, Ctrl+Shift+V pastes it, and Ctrl+Shift+Up moves focus to the tabs.
+- When the connection drops, the screen stays readable. Reconnect starts a new session in the server's folder. Programs from the old session do not come back.
+
+### Files
+
+- Files starts in the server's folder. Type a path to move, or open folders and files in the list. Folders come first, then files, both by name. Hidden files are listed.
+- Press a text file to read it. Files up to 1 MB open in the reader. Larger or non-text files show their size and a Download action.
+- The row menu has Rename, Copy path and Delete from server. Files also have Read and Download. Folders have Open.
+- Upload files with the button above the list, or drop them on it. A file with the same name is replaced only after you agree.
+- Download asks where to save each time. It starts in Downloads, then at the last folder you used, and can create a new folder there.
+- In the file list, the arrow keys move, Enter opens, F2 renames, Delete deletes and Shift+F10 opens the menu.
+- Rename and New folder refuse a name that is already taken.
+- Delete cannot be undone, because the server has no trash. A folder is deleted with everything in it. A link is deleted without touching what it points to.
+
+![A file row menu and a text file open in the reader](docs/images/files.png)
+
+### Manage servers
+
+- Edit opens the same form. Changes apply from the next connection. A new host or port asks for trust again. A new host, port or user also forgets the saved password.
+- Copy SSH command copies an `ssh` command with the user, host, port and key path. It never includes a password.
+- Disconnect asks first only while a file is being moved.
+- Remove closes the connection and deletes the entry, its fingerprint and any saved password. The key file and the server are not touched.
+
+## Roadmap
+
+This release is manual only: the extension gives agents no tools and sends nothing to a chat. Planned additions, in rough order:
+
+- Edit a remote file and save it back.
+- SSH agent and jump hosts.
+- More than one terminal for a server.
+- macOS and Windows.
+- Agent access, chosen for each server. A new server starts with Read files allowed, and Ask each time is available.
+- Upload and download folders.
+
+Plans only; timing and order may change.
+
+## Where data is kept
+
+- Servers and trusted fingerprints are in `servers.json` in the folder OpenChamber gives the extension, under `~/.config/openchamber/guest-data`.
+- Saved passwords and passphrases are in the system keyring, listed as "Remote SSH" with the server's name. Removing a server deletes its entry. Removing the whole extension does not, so remove your servers first.
+- Key files are never copied. `~/.ssh/config` is only read. `~/.ssh/known_hosts` is neither read nor changed.
+- A file being uploaded is kept in the extension's folder until the server has it.
+
+## Permissions
+
+OpenChamber asks you to allow the extension's local service before it runs. The service runs on the computer that runs OpenChamber. OpenChamber does not limit what an extension's service can do, so it can do anything your user account can.
+
+The service runs these tools:
+
+- `ssh` to read `~/.ssh/config` with `ssh -G`, so suggested hosts match what SSH itself would use.
+- `git` to match a repository folder to its project.
+- `secret-tool` to read, store and clear saved passwords and passphrases in the system keyring.
+- `xdg-user-dir` to find your Downloads folder.
+
+Remote SSH has no analytics and no server of its own. It contacts a server only when you connect or move files.
+
+## Limits
+
+- No jump hosts, SSH agent or second sign-in code.
+- Test connection and Browse folders give up after 8 seconds. A saved password or passphrase that cannot be read in 3 seconds is asked for in the form for that test. A test does not save anything.
+- One terminal for each server.
+- A text file up to 1 MB opens to read. Files are not edited.
+- A folder shows its first 5,000 items.
+- Folders are not uploaded or downloaded.
+- One upload, download or delete runs at a time.
+- A file whose name is not valid UTF-8 cannot be renamed or deleted from the panel. Use the terminal.
+- A dropped connection during an upload can leave a hidden file whose name starts with `.remote-ssh-` on the server.
+- SFTP cannot hold a folder open against changes. If another program swaps a folder for a link in the moment between the check and a removal, the delete can follow it. Do not delete a folder that another user can write to and might change.
+
+## Development
+
+The tests need Docker, Node, `ssh-keygen` and Playwright's Chromium (`bunx playwright install chromium`).
+
+| Command | What it does |
+| --- | --- |
+| `bun run build` | Writes `panel/main.js`, `panel/xterm.css` and `service/main.js` |
+| `bun run test` | Tests the built service against an OpenSSH server in a container |
+| `bun run test:ui` | Tests the built panel in a browser, with a stand-in for OpenChamber |
+| `bun run typecheck`, `bun run lint`, `bun run knip` | Static checks |
+
+Licenses of the bundled packages are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).

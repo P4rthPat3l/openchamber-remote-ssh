@@ -1,0 +1,155 @@
+import { copyFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { expect, fill, open, pickFromMenu, press, screen, setup, test, toasts, trust } from './fixtures.ts';
+
+const PASSWORD = 'correct horse';
+const inProject = `/?dir=${encodeURIComponent(process.cwd())}`;
+
+test('a host from ~/.ssh/config fills in the form, and one behind a jump host cannot be chosen', async ({ page }) => {
+  const { port, keyPath, home } = await setup(page);
+  copyFileSync(keyPath, join(home, '.ssh/shop key'));
+  writeFileSync(join(home, '.ssh/config'), `Host shop\n  HostName 127.0.0.1\n  Port ${port}\n  User deploy\n  IdentityFile "~/.ssh/shop key"\nHost shop-db\n  ProxyJump shop\n`);
+  await page.goto('/');
+  await press(page, 'servers-add-button');
+  await page.getByTestId('server-form-host-input').pressSequentially('sho');
+  await expect(page.getByTestId('server-form-host-suggestion-shop-db')).toContainText('not supported yet');
+  await page.getByTestId('server-form-host-suggestion-shop-db').click({ force: true });
+  await expect(page.getByTestId('server-form-user-input')).toHaveValue('');
+  // By keyboard.
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('server-form-user-input')).toHaveValue('deploy');
+  await expect(page.getByTestId('server-form-keyPath-input')).toHaveValue('~/.ssh/shop key');
+  await expect(page.getByTestId('server-form-port-input')).toHaveValue(String(port));
+  // By mouse.
+  await fill(page, { keyPath: 'shop' });
+  await page.getByTestId('server-form-keyPath-suggestion-~/.ssh/shop key').click();
+  await expect(page.getByTestId('server-form-keyPath-input')).toHaveValue('~/.ssh/shop key');
+  await press(page, 'server-form-save-connect-button');
+  await trust(page);
+  await pickFromMenu(page, 'copy');
+  expect(await page.evaluate(() => window.harness.clipboard)).toEqual([`ssh -i '~/.ssh/shop key' -p ${port} -- deploy@127.0.0.1`]);
+});
+
+test('a saved password signs in without a question, and is never shown again', async ({ page }) => {
+  const { port } = await setup(page);
+  await page.goto('/');
+  await press(page, 'servers-add-button');
+  await fill(page, { host: '127.0.0.1', port: String(port), user: 'admin', name: 'nas' });
+  await page.getByTestId('server-form-auth-password').check();
+  // Save is ticked, so a password is needed.
+  await press(page, 'server-form-save-connect-button');
+  await expect(page.getByTestId('server-form-secret-error')).toHaveText('Type it here, or untick Save.');
+  await fill(page, { secret: PASSWORD });
+  await press(page, 'server-form-save-connect-button');
+  await trust(page);
+  await pickFromMenu(page, 'disconnect');
+  await press(page, 'server-connect-button');
+  await expect(page.getByTestId('server-status')).toHaveText('Connected');
+
+  await pickFromMenu(page, 'edit');
+  await expect(page.getByTestId('server-form-secret-input')).toHaveValue('');
+  await expect(page.getByTestId('server-form-secret-input')).toHaveAttribute('placeholder', 'Saved');
+  // Another user means another password.
+  await fill(page, { user: 'deploy' });
+  await expect(page.getByTestId('server-form-secret-input')).toHaveAttribute('placeholder', '');
+  await fill(page, { user: 'admin', name: 'renamed' });
+  await press(page, 'server-form-save-button');
+  await expect(page.getByTestId('servers-all-group')).toContainText('renamed');
+  await expect(page.getByTestId('servers-all-group')).toContainText('Connected');
+  expect(await toasts(page)).toEqual([]);
+});
+
+test('a password that is not saved is used once, then asked for, and says when it is wrong', async ({ page }) => {
+  const { port } = await setup(page);
+  await page.goto('/');
+  await press(page, 'servers-add-button');
+  await fill(page, { host: '127.0.0.1', port: String(port), user: 'admin', name: 'asked' });
+  await page.getByTestId('server-form-auth-password').check();
+  await fill(page, { secret: PASSWORD });
+  const saved = page.getByTestId('server-form-secret-save-checkbox').getByRole('checkbox');
+  await saved.click();
+  await press(page, 'server-form-save-connect-button');
+  // The typed password outlives the trust question.
+  await trust(page);
+  await pickFromMenu(page, 'disconnect');
+  await press(page, 'server-connect-button');
+  await expect(page.getByTestId('server-secret')).toContainText('Password for asked');
+  await page.getByTestId('server-secret-value-save-checkbox').getByRole('checkbox').click();
+  await page.getByTestId('server-secret-value-input').focus();
+  await page.keyboard.type('wrong');
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('server-secret-value-error')).toContainText('did not accept');
+  // Save stays ticked after a wrong one.
+  await page.keyboard.type(PASSWORD);
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('server-status')).toHaveText('Connected');
+  await expect(screen(page)).toContainText('$');
+  await page.keyboard.type('exit');
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('server-ended')).toBeVisible();
+  // Save and connect also connects after an ended session.
+  await pickFromMenu(page, 'edit');
+  await expect(page.getByTestId('server-form-secret-input')).toHaveAttribute('placeholder', 'Saved');
+  // What was typed for one way to sign in does not become the other's.
+  await fill(page, { secret: 'typed' });
+  await page.getByTestId('server-form-auth-key').check();
+  await page.getByTestId('server-form-auth-password').check();
+  await expect(page.getByTestId('server-form-secret-input')).toHaveValue('');
+  await press(page, 'server-form-save-connect-button');
+  await expect(page.getByTestId('server-status')).toHaveText('Connected');
+});
+
+test('a passphrase is asked for only when the key has one', async ({ page }) => {
+  const { port, keyPath, lockedKeyPath } = await setup(page);
+  await page.goto('/');
+  await press(page, 'servers-add-button');
+  await fill(page, { host: '127.0.0.1', port: String(port), user: 'deploy', keyPath, name: 'locked' });
+  await page.waitForTimeout(400);
+  await expect(page.getByTestId('server-form-secret-input')).toBeHidden();
+  await fill(page, { keyPath: lockedKeyPath });
+  await fill(page, { secret: 'open sesame' });
+  await press(page, 'server-form-save-connect-button');
+  await trust(page);
+});
+
+test('a server moves between groups, and is removed after a question', async ({ page }) => {
+  const { keyPath } = await setup(page);
+  await page.goto(inProject);
+  await press(page, 'servers-add-button');
+  await fill(page, { host: 'example.com', user: 'deploy', keyPath, name: 'moving' });
+  await press(page, 'server-form-save-button');
+  await expect(page.getByTestId('servers-project-group')).toContainText('moving');
+  const row = page.getByTestId('servers-project-group').locator('.server-row');
+  await row.click({ button: 'right' });
+  await page.getByTestId('server-menu-edit-button').click();
+  await page.getByTestId('server-form-scope-all').check();
+  await press(page, 'server-form-save-button');
+  await expect(page.getByTestId('servers-all-group')).toContainText('moving');
+  await expect(page.getByTestId('servers-project-group')).toContainText('No servers here yet');
+
+  // With the keyboard: Tab reaches the row's buttons.
+  await page.getByTestId('servers-all-group').locator('.server-open').focus();
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('End');
+  await expect(page.getByTestId('server-menu-remove-button')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByTestId('server-remove')).toContainText('Remove moving?');
+  await press(page, 'server-remove-cancel-button');
+  await expect(page.getByTestId('servers-all-group')).toContainText('moving');
+  await page.getByTestId('servers-all-group').locator('.server-row').click({ button: 'right' });
+  await page.getByTestId('server-menu-remove-button').click();
+  await press(page, 'server-remove-confirm-button');
+  await expect(page.getByTestId('servers-empty')).toBeVisible();
+});
+
+test('removing a connected server closes its terminal', async ({ page }) => {
+  await open(page, 'open');
+  await expect(screen(page)).toBeVisible();
+  await pickFromMenu(page, 'remove');
+  await press(page, 'server-remove-confirm-button');
+  await expect(page.getByTestId('servers-empty')).toBeVisible();
+  expect(await toasts(page)).toEqual([]);
+});

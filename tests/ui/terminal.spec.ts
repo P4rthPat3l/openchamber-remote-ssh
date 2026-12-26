@@ -1,0 +1,118 @@
+import { createHash } from 'node:crypto';
+import type { Page } from '@playwright/test';
+import { expect, fill, open, pickFromMenu, press, screen, setup, test, toasts } from './fixtures.ts';
+
+const type = async (page: Page, text: string) => {
+  await page.keyboard.type(text);
+  await page.keyboard.press('Enter');
+};
+
+test('add a server, trust it, and work in its terminal', async ({ page }) => {
+  await open(page, 'work');
+  // The terminal has the focus at once.
+  await type(page, 'echo typed-$((40+2))');
+  await expect(screen(page)).toContainText('typed-42');
+  // The last column stands clear of the scrollbar, which is 8 px wide.
+  const [view, text] = await Promise.all([page.getByTestId('terminal').boundingBox(), screen(page).boundingBox()]);
+  expect((view?.x ?? 0) + (view?.width ?? 0) - (text?.x ?? 0) - (text?.width ?? 0)).toBeGreaterThanOrEqual(8);
+  await type(page, 'exit');
+  await expect(page.getByTestId('server-ended')).toContainText('Session ended');
+  await expect(screen(page)).toContainText('typed-42');
+  // Coming back to an ended session only shows it. Connecting again is asked for.
+  await page.getByTestId('server-back-button').click();
+  await page.getByText('work', { exact: true }).click();
+  await expect(page.getByTestId('server-ended')).toBeVisible();
+  await expect(screen(page)).toContainText('typed-42');
+  await press(page, 'server-reconnect-button');
+  await expect(page.getByTestId('server-status')).toHaveText('Connected');
+  await expect(screen(page)).not.toContainText('typed-42');
+  await pickFromMenu(page, 'disconnect');
+  await expect(page.getByTestId('server-idle')).toBeVisible();
+  expect(await toasts(page)).toEqual([]);
+});
+
+test('a reload shows the same terminal and types nothing into it', async ({ page }) => {
+  await open(page, 'reload');
+  // Both programs ask the terminal something, and got their answers then.
+  await type(page, `read -s -d R -p $'\\033[6n' answer; echo asked-$((1+1))`);
+  await expect(screen(page)).toContainText('asked-2');
+  await type(page, 'vim -u NONE /etc/services; echo closed-$((1+1))');
+  await expect(screen(page)).toContainText('/etc/services');
+  await type(page, ':q');
+  await expect(screen(page)).toContainText('closed-2');
+  await type(page, 'clear; echo still-$((1+1))-here');
+  await expect(screen(page)).toContainText('still-2-here');
+  const before = await screen(page).innerText();
+  await page.reload();
+  await expect(screen(page)).toContainText('still-2-here');
+  await page.waitForTimeout(500);
+  expect((await screen(page).innerText()).trimEnd()).toBe(before.trimEnd());
+});
+
+test('a second window shows the same terminal, and a query gets one answer', async ({ page, context }) => {
+  await open(page, 'shared');
+  const other = await context.newPage();
+  await other.goto('/');
+  await expect(other.getByTestId('terminal')).toBeVisible();
+  await page.bringToFront();
+  await type(page, 'echo seen-by-$((1+1))');
+  await expect(screen(page)).toContainText('seen-by-2');
+  await expect(screen(other)).toContainText('seen-by-2');
+  // Playwright gives both pages the focus. In a real browser only one window has it.
+  await other.evaluate(() => Object.defineProperty(document, 'hasFocus', { value: () => false }));
+  await type(page, `stty raw -echo; printf '\\033[6n'; sleep 0.7; dd bs=100 count=1 2>/dev/null | tr -d '\\033' | sed 's/^/answer:/'; stty sane; echo`);
+  await expect(screen(page)).toContainText(/answer:\[\d+;\d+R/);
+  await expect(screen(page)).not.toContainText(/R\s*\[\d+;\d+R/);
+});
+
+test('a long paste arrives whole', async ({ page }) => {
+  await open(page, 'paste');
+  await type(page, 'stty -echo; cat > /tmp/pasted; stty echo; md5sum /tmp/pasted; wc -c /tmp/pasted');
+  await page.waitForTimeout(300);
+  const text = Array.from({ length: 2500 }, (_, index) => `line ${index} with "quotes" and é 😀 text`).join('\n') + '\n';
+  await page.getByTestId('terminal-input').evaluate((element, pasted) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', pasted);
+    element.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true }));
+  }, text);
+  await page.keyboard.press('Control+D');
+  await expect(screen(page)).toContainText(createHash('md5').update(text).digest('hex'), { timeout: 20_000 });
+});
+
+test('the terminal keeps Tab, copies with Ctrl+Shift+C, and Ctrl+Shift+Up leaves it', async ({ page }) => {
+  await open(page, 'keys');
+  await page.keyboard.type('echo co');
+  await page.keyboard.press('Tab');
+  await type(page, 'pied-text');
+  await expect(screen(page)).toContainText('copied-text');
+  const word = await screen(page).locator('div', { hasText: /^copied-text/ }).boundingBox();
+  if (!word) throw new Error('the output is not on screen');
+  await page.mouse.dblclick(word.x + 20, word.y + word.height / 2);
+  await page.keyboard.press('Control+Shift+C');
+  expect(await page.evaluate(() => window.harness.clipboard)).toEqual([expect.stringMatching(/^copied/)]);
+  await page.keyboard.press('Control+Shift+ArrowUp');
+  await expect(page.getByTestId('server-tabs-terminal')).toBeFocused();
+});
+
+test('mistakes show under their field, and without a folder only All projects can be chosen', async ({ page }) => {
+  await page.goto('/');
+  await press(page, 'servers-add-button');
+  await expect(page.getByTestId('server-form-scope-project')).toBeDisabled();
+  await page.getByTestId('server-form-port-input').fill('99999');
+  await press(page, 'server-form-save-button');
+  await expect(page.getByTestId('server-form-host-error')).toHaveText('Enter a host name or IP address.');
+  await expect(page.getByTestId('server-form-port-error')).toHaveText('Enter a port from 1 to 65535.');
+  await page.getByTestId('server-form-host-input').fill('example.com');
+  await expect(page.getByTestId('server-form-host-error')).toBeHidden();
+});
+
+test('a server of this project is listed under it', async ({ page }) => {
+  await page.goto(`/?dir=${encodeURIComponent(process.cwd())}`);
+  await press(page, 'servers-add-button');
+  await expect(page.getByTestId('server-form-scope-project')).toBeChecked();
+  const { keyPath } = await setup(page);
+  await fill(page, { host: '127.0.0.1', user: 'deploy', keyPath, name: 'mine' });
+  await press(page, 'server-form-save-button');
+  await expect(page.getByTestId('servers-project-group')).toContainText('mine');
+  await expect(page.getByTestId('servers-all-group')).not.toContainText('mine');
+});

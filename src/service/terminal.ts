@@ -1,0 +1,92 @@
+import { randomUUID } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
+import type { Client, ClientChannel } from 'ssh2';
+import type { InputRequest, ReadAnswer, ReadRequest, SizeRequest } from '../contract.ts';
+
+const KEPT = 1_000_000;
+const MAX_ANSWER = 256_000;
+const MAX_UNREAD = 500_000;
+const READER_GONE = 5000;
+
+export type Shell = {
+  id: string;
+  channel: ClientChannel;
+  /** The latest output. Its first character has the position `start`. */
+  text: string;
+  start: number;
+  readTo: number;
+  readAt: number;
+  /** The window whose size the shell has. */
+  owner: string | null;
+  cols: number;
+  rows: number;
+};
+
+export const endOf = (shell: Shell) => shell.start + shell.text.length;
+
+/** Opens in the folder through the user's own login shell, and in the home folder when it is gone. */
+function startCommand(folder: string): string | null {
+  const path = folder.replace(/^~(\/|$)/, '');
+  if (!path) return null;
+  const target = path.startsWith('/') ? path : `./${path}`;
+  return `cd '${target.replaceAll("'", "'\\''")}' 2>/dev/null; exec "$SHELL" -l`;
+}
+
+export async function openShell(client: Client, folder: string, onOutput: (shell: Shell) => void): Promise<Shell> {
+  const pty = { term: 'xterm-256color', cols: 80, rows: 24 };
+  const command = startCommand(folder);
+  const channel = await new Promise<ClientChannel>((resolve, reject) => {
+    const done = (error: Error | undefined, opened: ClientChannel) => (error ? reject(error) : resolve(opened));
+    if (command) client.exec(command, { pty }, done);
+    else client.shell(pty, done);
+  });
+  const shell: Shell = { id: randomUUID(), channel, text: '', start: 0, readTo: 0, readAt: 0, owner: null, cols: pty.cols, rows: pty.rows };
+  const decoder = new StringDecoder('utf8');
+  channel.on('data', (data: Buffer) => {
+    shell.text += decoder.write(data);
+    if (shell.text.length > 2 * KEPT) {
+      const cut = shell.text.length - KEPT;
+      shell.text = shell.text.slice(cut);
+      shell.start += cut;
+    }
+    holdBack(shell);
+    onOutput(shell);
+  });
+  return shell;
+}
+
+/** Slows a flood down to what the window can draw. Without a window reading, nothing is held back and old output is cut. */
+function holdBack(shell: Shell) {
+  if (shell.channel.isPaused() || endOf(shell) - shell.readTo < MAX_UNREAD || Date.now() - shell.readAt > READER_GONE) return;
+  shell.channel.pause();
+  const timer = setInterval(() => {
+    const isCaughtUp = endOf(shell) - shell.readTo < MAX_UNREAD / 2;
+    if (!isCaughtUp && Date.now() - shell.readAt < READER_GONE) return;
+    clearInterval(timer);
+    shell.channel.resume();
+  }, 10);
+}
+
+export function readShell(shell: Shell, { after }: ReadRequest): ReadAnswer {
+  const from = Math.max(after, shell.start);
+  const data = shell.text.slice(from - shell.start, from - shell.start + MAX_ANSWER);
+  const seen = shell.readTo;
+  shell.readTo = Math.max(seen, from + data.length);
+  shell.readAt = Date.now();
+  return { from, data, seen };
+}
+
+export function writeShell(shell: Shell, request: InputRequest): void {
+  resizeShell(shell, { ...request, isFocused: true });
+  shell.channel.write(request.data);
+}
+
+/** The window last typed or clicked in sets the size. Another one cannot take it by being resized. */
+export function resizeShell(shell: Shell, { viewer, cols, rows, isFocused }: Omit<SizeRequest, 'id' | 'shell'>): void {
+  if (!isFocused && shell.owner !== null && shell.owner !== viewer) return;
+  shell.owner = viewer;
+  if (shell.cols === cols && shell.rows === rows) return;
+  shell.cols = cols;
+  shell.rows = rows;
+  shell.channel.setWindow(rows, cols, 0, 0);
+}

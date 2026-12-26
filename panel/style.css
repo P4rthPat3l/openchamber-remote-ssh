@@ -1,0 +1,1000 @@
+/* Colours, fonts and radius come from the host theme, set on <html> by the SDK.
+   Shapes follow Git+ and OpenChamber's own Git tab. Sizes are pixel values over 14, so they follow the interface font size. */
+:root {
+  --edge: color-mix(in srgb, var(--oc-border) 70%, transparent);
+  --focus-fill: linear-gradient(var(--oc-hover), var(--oc-hover));
+  --text-label: calc(13.5rem / 14);
+  --text-meta: calc(12.5rem / 14);
+  --text-micro: calc(12rem / 14);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root,
+.app {
+  height: 100%;
+  margin: 0;
+}
+
+/* The kit reserves a scrollbar gutter on the root, which never scrolls here. */
+:root:root {
+  scrollbar-gutter: auto;
+}
+
+body {
+  overflow: hidden;
+  background: var(--oc-bg);
+  line-height: 1.45;
+}
+
+:is(h1, h2, p) {
+  margin: 0;
+}
+
+svg {
+  flex: none;
+  width: calc(16rem / 14);
+  height: calc(16rem / 14);
+}
+
+.app,
+.form-view,
+.server-view {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+}
+
+.loading {
+  align-items: center;
+  justify-content: center;
+}
+
+.muted {
+  color: var(--oc-muted);
+}
+
+.success {
+  color: var(--oc-success-text);
+}
+
+.error {
+  color: var(--oc-error-text);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .spinning {
+    animation: spin 1s linear infinite;
+  }
+}
+
+@keyframes spin {
+  to {
+    rotate: 1turn;
+  }
+}
+
+/* The kit sizes its text for a 16 px root, and the host gives an extension 14 px. These are the app's sizes. */
+#root .oc-sdk-btn[data-size='sm']:not(.icon-button) {
+  font-size: calc(13rem / 14);
+}
+
+.kit {
+  display: inline-flex;
+}
+
+/* These outrank the kit's button rules, which it injects after this file. */
+button.oc-sdk-btn.icon-button {
+  position: relative;
+  width: calc(28rem / 14);
+  height: calc(28rem / 14);
+  flex: none;
+  padding: 0;
+}
+
+/* Tooltips read the button's own label. */
+.icon-button::after {
+  content: attr(aria-label);
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 10;
+  padding: calc(6rem / 14) calc(12rem / 14);
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+  background: var(--oc-elevated);
+  box-shadow: var(--oc-sdk-float);
+  color: var(--oc-elevated-fg);
+  font-size: var(--text-meta);
+  font-weight: 400;
+  line-height: 1.45;
+  white-space: nowrap;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.icon-button:first-child::after {
+  right: auto;
+  left: 0;
+}
+
+.icon-button:is(:hover, :focus-visible)::after {
+  opacity: 1;
+  visibility: visible;
+  transition:
+    opacity 150ms ease-out 300ms,
+    visibility 0s 300ms;
+}
+
+/* A title says why it cannot be pressed, in place of the label. */
+.icon-button[title]::after {
+  display: none;
+}
+
+button.oc-sdk-btn.icon-button:disabled,
+#root .context-menu .oc-sdk-option:disabled {
+  pointer-events: auto;
+}
+
+/* A finger leaves a button hovered after a tap. */
+@media (hover: none) {
+  .icon-button::after {
+    display: none;
+  }
+}
+
+#root :is(button, input):focus-visible,
+.file-text:focus-visible,
+.switch label:has(:focus-visible) {
+  outline: 1px solid var(--oc-primary);
+  outline-offset: -1px;
+}
+
+/* Header */
+
+.header {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: calc(8rem / 14);
+  height: calc(44rem / 14);
+  padding: 0 calc(8rem / 14);
+}
+
+.header h1 {
+  overflow: hidden;
+  font-size: calc(14rem / 14);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.header > .status {
+  margin-right: auto;
+}
+
+/* A long one leaves room for the name. The page below says it in full. */
+:is(.header, .server-open) > .status {
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status {
+  flex: none;
+  font-size: var(--text-micro);
+  font-weight: 500;
+}
+
+/* Server list */
+
+.servers {
+  flex: 1;
+  min-height: 0;
+  padding-top: calc(4rem / 14);
+  overflow: auto;
+}
+
+.group-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: calc(34rem / 14);
+  padding: 0 calc(8rem / 14) 0 calc(12rem / 14);
+}
+
+.group-heading h2 {
+  font-size: var(--text-label);
+  font-weight: 600;
+}
+
+.group-empty {
+  padding: calc(4rem / 14) calc(12rem / 14) calc(12rem / 14);
+  font-size: var(--text-meta);
+}
+
+.server-row {
+  display: flex;
+  align-items: center;
+  height: calc(48rem / 14);
+  margin: 0 calc(4rem / 14);
+  padding-right: calc(4rem / 14);
+  border-radius: calc(6rem / 14);
+}
+
+.server-open {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: calc(10rem / 14);
+  align-self: stretch;
+  min-width: 0;
+  padding: 0 calc(8rem / 14);
+  border: 0;
+  border-radius: inherit;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* It takes no room until the row is pointed at or holds the focus. */
+@media (hover: hover) {
+  .server-row:not(:hover, :focus-within) > .icon-button {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+.server-open > svg:not(.success, .error) {
+  color: var(--oc-muted);
+}
+
+.server-row:is(:hover, :focus-within) {
+  background-image: var(--focus-fill);
+}
+
+.server-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.server-text > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.server-name {
+  font-size: var(--text-label);
+  font-weight: 500;
+}
+
+.server-address {
+  font-size: var(--text-micro);
+}
+
+/* Form */
+
+.form {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: calc(16rem / 14);
+  min-height: 0;
+  padding: calc(4rem / 14) calc(12rem / 14) calc(16rem / 14);
+  overflow: auto;
+}
+
+.form-row {
+  display: flex;
+  gap: calc(8rem / 14);
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: calc(4rem / 14);
+  flex: none;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: var(--text-meta);
+}
+
+.form-row > .field:first-child {
+  flex: 1;
+}
+
+.form-row > .field:last-child {
+  width: calc(80rem / 14);
+}
+
+.field legend {
+  margin-bottom: calc(4rem / 14);
+  padding: 0;
+}
+
+.field-box {
+  position: relative;
+  display: flex;
+}
+
+.field-box > svg {
+  position: absolute;
+  top: 50%;
+  right: calc(8rem / 14);
+  color: var(--oc-muted);
+  pointer-events: none;
+  translate: 0 -50%;
+}
+
+#root .field-box > .icon-button {
+  position: absolute;
+  top: 50%;
+  right: calc(4rem / 14);
+  z-index: 1;
+  translate: 0 -50%;
+}
+
+#root .field-box:has(> svg) > .oc-sdk-input {
+  padding-right: calc(28rem / 14);
+}
+
+#root .field-box:has(> .icon-button) > .oc-sdk-input {
+  padding-right: calc(36rem / 14);
+}
+
+#root .suggestions {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  left: 0;
+  z-index: 20;
+  max-height: calc(220rem / 14);
+  overflow-y: auto;
+}
+
+.suggestion {
+  display: flex;
+  flex-direction: column;
+  padding: calc(6rem / 14) calc(8rem / 14);
+  border-radius: calc(6rem / 14);
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.suggestion:is(:hover, [aria-selected='true']) {
+  background: var(--oc-hover);
+}
+
+/* The kit fades it, but it says why it cannot be chosen. */
+#root .suggestion[aria-disabled='true'] {
+  color: var(--oc-muted);
+  opacity: 1;
+  cursor: default;
+}
+
+.suggestion > .muted {
+  font-size: var(--text-micro);
+}
+
+#root .oc-sdk-check {
+  font-size: var(--text-meta);
+}
+
+#root .oc-sdk-check-desc {
+  font-size: var(--text-micro);
+}
+
+#root .field .oc-sdk-input {
+  width: 100%;
+  height: calc(32rem / 14);
+  font-size: var(--text-label);
+}
+
+#root .field .oc-sdk-input[aria-invalid='true'] {
+  border-color: var(--oc-error);
+}
+
+.help {
+  font-size: var(--text-micro);
+  overflow-wrap: anywhere;
+}
+
+.form-actions {
+  display: flex;
+  flex: none;
+  justify-content: flex-end;
+  gap: calc(8rem / 14);
+  padding: calc(12rem / 14);
+  border-top: 1px solid var(--edge);
+}
+
+.connection-test {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: calc(6rem / 14);
+}
+
+.switch {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: calc(8rem / 14);
+  background: var(--oc-muted-surface);
+}
+
+.switch :is(label, button) {
+  position: relative;
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  height: calc(28rem / 14);
+  border: 1px solid transparent;
+  border-radius: calc(6rem / 14);
+  color: var(--oc-muted);
+  font-size: calc(13rem / 14);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.switch button {
+  padding: 0;
+  background: none;
+  font-family: inherit;
+}
+
+.switch :is(label:has(:checked), [aria-selected='true']) {
+  border-color: var(--edge);
+  background: var(--oc-elevated);
+  color: var(--oc-elevated-fg);
+}
+
+/* On dark the raised surface and the track have the same colour. */
+:root[data-oc-theme='dark'] .switch :is(label:has(:checked), [aria-selected='true']) {
+  background: color-mix(in srgb, var(--oc-fg) 10%, var(--oc-elevated));
+}
+
+.switch label:has(:disabled) {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* It covers its label unseen, so it takes the click itself. */
+.switch input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+}
+
+/* Messages and dialogs */
+
+.message {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  /* A low frame scrolls from the icon down instead of cutting it off. */
+  justify-content: safe center;
+  min-height: 0;
+  padding: calc(32rem / 14) calc(24rem / 14);
+  overflow: auto;
+  text-align: center;
+}
+
+.message > svg {
+  width: calc(24rem / 14);
+  height: calc(24rem / 14);
+  margin-bottom: calc(16rem / 14);
+}
+
+.message > svg:not(.error) {
+  color: var(--oc-muted);
+}
+
+.message-title {
+  font-size: var(--text-label);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.message-body {
+  max-width: min(calc(400rem / 14), 100%);
+  margin-top: calc(4rem / 14);
+  color: var(--oc-muted);
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
+}
+
+.message-actions,
+.dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(8rem / 14);
+  margin-top: calc(16rem / 14);
+}
+
+.message-actions {
+  justify-content: center;
+}
+
+.dialog-actions {
+  justify-content: flex-end;
+}
+
+.dialog > .field {
+  margin: calc(16rem / 14) 0 calc(8rem / 14);
+}
+
+#root .context-menu {
+  z-index: 50;
+  max-height: calc(100vh - 8px);
+  overflow-y: auto;
+}
+
+#root .context-menu .oc-sdk-option {
+  font-size: calc(13rem / 14);
+}
+
+#root .context-menu .oc-sdk-option:is(:hover, :focus-visible) {
+  background-color: var(--oc-hover);
+}
+
+#root .context-menu .oc-sdk-option[data-destructive='true'] {
+  color: var(--oc-error-text);
+}
+
+/* A line sets apart what ends something, and what cannot be undone. */
+#root .context-menu .oc-sdk-option:is([data-id='disconnect'], [data-destructive='true'])::before {
+  content: '';
+  position: absolute;
+  top: -1px;
+  right: 0;
+  left: 0;
+  border-top: 1px solid var(--edge);
+}
+
+#root .context-menu .oc-sdk-option:is([data-id='disconnect'], [data-destructive='true']) {
+  position: relative;
+  margin-top: 2px;
+}
+
+#root .context-menu .oc-sdk-option[data-destructive='true']:is(:hover, :focus-visible) {
+  background-color: color-mix(in srgb, var(--oc-error) 12%, transparent);
+}
+
+.fingerprint {
+  display: flex;
+  flex-direction: column;
+  gap: calc(4rem / 14);
+  width: 100%;
+  max-width: calc(400rem / 14);
+  margin-top: calc(16rem / 14);
+  font-size: var(--text-meta);
+  text-align: left;
+}
+
+.fingerprint code {
+  padding: calc(6rem / 14) calc(10rem / 14);
+  border: 1px solid var(--edge);
+  border-radius: calc(6rem / 14);
+  background: var(--oc-elevated);
+  color: var(--oc-elevated-fg);
+  font-family: var(--oc-mono);
+  font-size: var(--text-micro);
+  overflow-wrap: anywhere;
+}
+
+.dialog {
+  width: min(calc(344rem / 14), calc(100vw - 2rem));
+  padding: calc(20rem / 14);
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+  background: var(--oc-bg);
+  box-shadow: var(--oc-sdk-float);
+  color: var(--oc-fg);
+}
+
+.dialog::backdrop {
+  background: rgb(0 0 0 / 0.6);
+  backdrop-filter: blur(4px);
+}
+
+.dialog-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.dialog-body {
+  margin-top: calc(8rem / 14);
+  color: var(--oc-muted);
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
+}
+
+/* Terminal */
+
+.notice {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(8rem / 14);
+  margin: 0 calc(8rem / 14) calc(4rem / 14);
+  padding: calc(6rem / 14) calc(6rem / 14) calc(6rem / 14) calc(10rem / 14);
+  border: 1px solid var(--edge);
+  border-radius: calc(8rem / 14);
+  background: var(--oc-elevated);
+  color: var(--oc-elevated-fg);
+  font-size: var(--text-meta);
+}
+
+/* xterm calls its own element `terminal`. */
+.terminal-box {
+  flex: 1;
+  min-height: 0;
+  margin: calc(4rem / 14) 0 calc(8rem / 14) calc(12rem / 14);
+  overflow: hidden;
+}
+
+/* Tabs and Files */
+
+.tabs {
+  flex: none;
+  margin: 0 calc(8rem / 14) calc(4rem / 14);
+}
+
+.layers {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.layer {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* It keeps its size and scroll position, which `display: none` would not. */
+.layer[data-hidden='true'] {
+  visibility: hidden;
+}
+
+.folder-bar,
+.file-header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: calc(4rem / 14);
+  height: calc(40rem / 14);
+  padding: 0 calc(8rem / 14);
+}
+
+#root .folder-bar .oc-sdk-input {
+  flex: 1;
+  min-width: 0;
+  height: calc(28rem / 14);
+  font-family: var(--oc-mono);
+  font-size: var(--text-micro);
+}
+
+.file-list {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+}
+
+.file-row {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: calc(8rem / 14);
+  height: calc(30rem / 14);
+  margin: 0 calc(4rem / 14);
+  padding: 0 calc(8rem / 14);
+  border: 0;
+  border-radius: calc(6rem / 14);
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: var(--text-label);
+  text-align: left;
+  cursor: pointer;
+}
+
+.file-line {
+  position: relative;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+}
+
+.file-line:is(:hover, :focus-within) > .file-row,
+.save-list .file-row:is(:hover, :focus-visible) {
+  background-image: var(--focus-fill);
+}
+
+.file-line:not([data-kind='file']):is(:hover, :focus-within) > .file-row {
+  padding-right: calc(38rem / 14);
+}
+
+/* They take the place of the size while the row is pointed at or holds the focus. */
+.file-actions {
+  position: absolute;
+  top: 0;
+  right: calc(8rem / 14);
+  display: flex;
+  gap: 2px;
+  height: 100%;
+  align-items: center;
+}
+
+#root .file-actions .icon-button {
+  width: calc(26rem / 14);
+  height: calc(26rem / 14);
+}
+
+/* A tooltip would cover the next row's buttons. */
+.file-actions .icon-button::after {
+  display: none;
+}
+
+.file-line[data-kind='file']:is(:hover, :focus-within) .file-size {
+  visibility: hidden;
+}
+
+/* A long name ends before the buttons. */
+.file-line[data-kind='file']:is(:hover, :focus-within) > .file-row {
+  padding-right: calc(64rem / 14);
+}
+
+@media (hover: hover) {
+  .file-line:not(:hover, :focus-within) > .file-actions {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+/* Without a pointer they are always there, beside the size. */
+@media (hover: none) {
+  .file-line[data-kind='file'] > .file-row {
+    padding-right: calc(68rem / 14);
+  }
+
+  .file-line:not([data-kind='file']) > .file-row {
+    padding-right: calc(40rem / 14);
+  }
+
+  .file-line[data-kind='file']:is(:hover, :focus-within) .file-size {
+    visibility: visible;
+  }
+}
+
+.file-list[data-dropping='true'] {
+  outline: 2px dashed var(--oc-primary);
+  outline-offset: -6px;
+  background: color-mix(in srgb, var(--oc-primary) 8%, transparent);
+}
+
+.file-row > svg {
+  color: var(--oc-muted);
+}
+
+.file-row[aria-disabled='true'] {
+  color: var(--oc-muted);
+  cursor: default;
+}
+
+.file-name,
+.file-header h2 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Spaces are part of a name. */
+.file-name {
+  flex: 1;
+  white-space: pre;
+}
+
+.file-size {
+  flex: none;
+  font-size: var(--text-micro);
+}
+
+.file-more {
+  padding: calc(8rem / 14) calc(12rem / 14);
+  font-size: var(--text-meta);
+}
+
+.file-header h2 {
+  flex: 1;
+  font-size: var(--text-label);
+  font-weight: 600;
+}
+
+.file-header > .muted {
+  flex: none;
+  font-size: var(--text-micro);
+}
+
+.file-place {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(8rem / 14);
+  padding: 0 calc(12rem / 14) calc(8rem / 14);
+  border-bottom: 1px solid var(--edge);
+  font-size: var(--text-micro);
+  white-space: nowrap;
+}
+
+.file-place > .muted {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.file-text {
+  display: flex;
+  flex: 1;
+  align-items: flex-start;
+  min-height: 0;
+  overflow: auto;
+  font-size: var(--text-micro);
+}
+
+.file-text pre {
+  margin: 0;
+  padding: calc(8rem / 14) calc(12rem / 14);
+  font-family: var(--oc-mono);
+}
+
+/* They stay in sight while the text scrolls sideways. */
+.file-numbers {
+  position: sticky;
+  left: 0;
+  border-right: 1px solid var(--edge);
+  background: var(--oc-bg);
+  color: var(--oc-muted);
+  text-align: right;
+  user-select: none;
+}
+
+/* Uploads and downloads */
+
+.transfer-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: calc(8rem / 14);
+  padding: calc(8rem / 14) calc(12rem / 14);
+  border-top: 1px solid var(--edge);
+  background: var(--oc-elevated);
+  color: var(--oc-elevated-fg);
+  font-size: var(--text-meta);
+}
+
+.transfer-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: calc(2rem / 14);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.transfer-head {
+  display: flex;
+  justify-content: space-between;
+  gap: calc(8rem / 14);
+}
+
+.transfer-head > [role='status'] {
+  min-width: 0;
+}
+
+.transfer-title {
+  font-weight: 500;
+}
+
+.transfer-count {
+  flex: none;
+}
+
+.transfer-line {
+  height: calc(3rem / 14);
+  margin-top: calc(4rem / 14);
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--oc-muted-surface);
+}
+
+/* On dark the raised surface and the track have the same colour. */
+:root[data-oc-theme='dark'] .transfer-line {
+  background: color-mix(in srgb, var(--oc-fg) 14%, var(--oc-elevated));
+}
+
+.transfer-line > div {
+  height: 100%;
+  background: var(--oc-primary);
+}
+
+.replace-names {
+  max-height: calc(160rem / 14);
+  margin: calc(12rem / 14) 0 0;
+  padding-left: calc(20rem / 14);
+  overflow: auto;
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
+}
+
+.save-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(8rem / 14);
+  margin-top: calc(16rem / 14);
+}
+
+.save-box {
+  margin-top: calc(12rem / 14);
+  padding: calc(4rem / 14);
+  border: 1px solid var(--edge);
+  border-radius: calc(8rem / 14);
+}
+
+.save-folder {
+  display: flex;
+  align-items: center;
+  gap: calc(4rem / 14);
+}
+
+.save-folder code {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--oc-mono);
+  font-size: var(--text-micro);
+  overflow-wrap: anywhere;
+}
+
+.save-list {
+  display: flex;
+  flex-direction: column;
+  height: calc(180rem / 14);
+  overflow: auto;
+}
+
+.save-list > .help {
+  padding: calc(4rem / 14) calc(12rem / 14);
+}
+
+.save-list > .kit {
+  margin: auto;
+}
