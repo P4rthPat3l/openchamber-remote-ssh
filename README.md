@@ -57,6 +57,7 @@ Mistakes are checked when you press Save and shown under each field.
 - The row menu has Rename, Copy path and Delete from server. Files also have Read and Download. Folders have Open.
 - Upload files with the button above the list, or drop them on it. A file with the same name is replaced only after you agree.
 - Download asks where to save each time. It starts in Downloads, then at the last folder you used, and can create a new folder there.
+- A new download gets the permissions the file has on the server, so a private file stays private. You can always read and write it.
 - In the file list, the arrow keys move, Enter opens, F2 renames, Delete deletes and Shift+F10 opens the menu.
 - Rename and New folder refuse a name that is already taken.
 - Delete cannot be undone, because the server has no trash. A folder is deleted with everything in it. A link is deleted without touching what it points to.

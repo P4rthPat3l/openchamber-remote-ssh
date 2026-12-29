@@ -1,9 +1,10 @@
 # A real OpenSSH server for the tests. The harness gives it a port and mounts the keys at /keys.
 FROM alpine:3.22
-RUN apk add --no-cache openssh bash vim coreutils \
+RUN apk add --no-cache openssh bash fish vim coreutils \
   && ssh-keygen -A \
   && adduser -D -s /bin/bash deploy && passwd -u deploy \
   && adduser -D -s /bin/bash admin && echo 'admin:correct horse' | chpasswd \
+  && adduser -D -s /usr/bin/fish fisher && passwd -u fisher \
   && mkdir -p "/srv/it's here"
 # sshd takes the first value it finds, so these replace the packaged settings.
 RUN printf 'Include /etc/ssh/sshd_config.d/*.conf\nPasswordAuthentication yes\nAuthorizedKeysFile /keys/authorized_keys\nStrictModes no\nLogLevel VERBOSE\nPerSourcePenalties no\nSubsystem sftp internal-sftp\n' > /etc/ssh/sshd_config

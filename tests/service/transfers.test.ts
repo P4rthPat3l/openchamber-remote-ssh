@@ -239,6 +239,17 @@ test('a file in the local folder is replaced only when that was agreed, and keep
   expect(existsSync(join(folder, 'nowhere'))).toBe(false);
 });
 
+test('a downloaded file that is private on the server stays private here', async () => {
+  const folder = temporary();
+  for (const [name, mode] of [['private.env', '600'], ['read-only.key', '400']] as const) {
+    put(`/srv/up/${name}`, 'secret', mode);
+    await download(`/srv/up/${name}`, folder);
+    expect((await ended()).status).toBe('done');
+    // The owner can also write it, as with OpenSSH's own download.
+    expect(statSync(join(folder, name)).mode & 0o777).toBe(0o600);
+  }
+});
+
 test('replacing through a link keeps the link, and the permissions of its target', async () => {
   const folder = remoteFolder('links');
   remote(`mkdir ${folder}/releases && chown deploy ${folder}/releases`);

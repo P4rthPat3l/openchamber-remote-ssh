@@ -4804,7 +4804,7 @@ var require_utils = __commonJS(function(exports, module) {
 
 // node_modules/ssh2/lib/protocol/crypto/poly1305.js
 var require_poly1305 = __commonJSRetry(function(exports, module) {
-  var __filename = "/home/parth/Production/openchamber-ssh/node_modules/ssh2/lib/protocol/crypto/poly1305.js";
+  var __filename = "/node_modules/ssh2/lib/protocol/crypto/poly1305.js";
   async function createPoly1305(moduleArg = {}) {
     var Module = moduleArg;
     var _scriptName;
@@ -25244,7 +25244,7 @@ function startCommand(folder) {
   if (!path)
     return null;
   const target = path.startsWith("/") ? path : `./${path}`;
-  return `cd '${target.replaceAll("'", "'\\''")}' 2>/dev/null; exec "$SHELL" -l`;
+  return `cd '${target.replace(/['\\]/g, "'\\$&'")}' 2>/dev/null; exec "$SHELL" -l`;
 }
 async function openShell(client, folder, onOutput) {
   const pty = { term: "xterm-256color", cols: 80, rows: 24 };
@@ -26294,7 +26294,8 @@ async function startDownload({ id, path, folder, isReplacing }) {
   requireIdle();
   discard();
   const transfer = { ...newTransfer(server), kind: "download", folder: shortenHome(folder), name, count: 1, total: stats.size };
-  job = { kind: "download", transfer, controller: new AbortController, isRefused: false, path, folder, replaced: existing && versionOf(existing) };
+  const mode = stats.mode & 511 | 384;
+  job = { kind: "download", transfer, controller: new AbortController, isRefused: false, path, folder, replaced: existing && versionOf(existing), mode };
   run(job);
   announceState();
   return { transfer: transfer.id };
@@ -26459,7 +26460,7 @@ async function fetchFile(download, running) {
   const target = join5(folder, transfer.name);
   const part = join5(folder, partName());
   const old = replaced === null ? null : await stat2(target).catch(() => null);
-  const file = await open2(part, "wx");
+  const file = await open2(part, "wx", download.mode);
   try {
     if (old)
       await file.chmod(old.mode & 4095).catch(() => {});

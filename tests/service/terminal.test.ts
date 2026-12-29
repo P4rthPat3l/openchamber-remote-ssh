@@ -152,6 +152,20 @@ test('the terminal opens in the folder of the server, and at home when it is gon
   }
 });
 
+test('a folder name cannot run a command, also in a fish login shell', async () => {
+  // In single quotes, fish reads a backslash as an escape, and sh does not.
+  const folder = String.raw`/srv/\';touch PWNED;#`;
+  sshd.exec('mkdir', folder);
+  sshd.exec('chmod', '777', folder);
+  for (const user of ['deploy', 'fisher']) {
+    const id = `hostile-${user}`;
+    const shell = shellId(await service.open(sshd, { id, user, folder }));
+    await service.type(id, shell, 'echo "<$PWD>"\r');
+    expect(await service.output(id, shell, /<\/.*>/)).toContain(`<${folder}>`);
+  }
+  expect(sshd.exec('find', '/home', '/srv', '-name', 'PWNED')).toBe('');
+});
+
 test('the size follows the window last typed in', async () => {
   const shell = shellId(await service.open(sshd, { id: 'size' }));
   const resize = (viewer: string, cols: number, isFocused: boolean) => service.post('/terminal/size', { id: 'size', shell, viewer, cols, rows: 30, isFocused });

@@ -27,4 +27,7 @@ for (const config of builds) {
   if (!result.success) throw new AggregateError(result.logs, `failed to build ${config.entrypoints[0]}`);
   console.log(`built ${config.outdir}/main.js, ${Math.round((result.outputs[0]?.size ?? 0) / 1024)} KB`);
 }
+// Bun writes the full path of a bundled CommonJS file into it, which names the user who built it.
+const service = Bun.file('service/main.js');
+await Bun.write(service, (await service.text()).replaceAll(process.cwd(), ''));
 await cp('node_modules/@xterm/xterm/css/xterm.css', 'panel/xterm.css');

@@ -29,7 +29,8 @@ function startCommand(folder: string): string | null {
   const path = folder.replace(/^~(\/|$)/, '');
   if (!path) return null;
   const target = path.startsWith('/') ? path : `./${path}`;
-  return `cd '${target.replaceAll("'", "'\\''")}' 2>/dev/null; exec "$SHELL" -l`;
+  // Quotes and backslashes stand outside the single quotes, because fish reads a backslash inside them as an escape.
+  return `cd '${target.replace(/['\\]/g, "'\\$&'")}' 2>/dev/null; exec "$SHELL" -l`;
 }
 
 export async function openShell(client: Client, folder: string, onOutput: (shell: Shell) => void): Promise<Shell> {

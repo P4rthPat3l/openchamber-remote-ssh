@@ -42,8 +42,8 @@ type Job = {
   isRefused: boolean;
 } & (
   | { kind: 'upload'; files: UploadFile[]; idle: NodeJS.Timeout; isWriting: boolean; isHandOverLost: boolean }
-  /** `replaced` is the version of the local file that is replaced. Null saves a new file. */
-  | { kind: 'download'; path: string; folder: string; replaced: string | null }
+  /** `replaced` is the version of the local file that is replaced. Null saves a new file, with `mode`. */
+  | { kind: 'download'; path: string; folder: string; replaced: string | null; mode: number }
   | { kind: 'delete'; itemKind: DeleteRequest['kind'] }
 );
 type Upload = Extract<Job, { kind: 'upload' }>;
@@ -263,7 +263,9 @@ export async function startDownload({ id, path, folder, isReplacing }: DownloadR
   requireIdle();
   discard();
   const transfer = { ...newTransfer(server), kind: 'download' as const, folder: shortenHome(folder), name, count: 1, total: stats.size };
-  job = { kind: 'download', transfer, controller: new AbortController(), isRefused: false, path, folder, replaced: existing && versionOf(existing) };
+  // As OpenSSH's own download does: the server file's permissions, so a private file stays private, and the owner can write it.
+  const mode = (stats.mode & 0o777) | 0o600;
+  job = { kind: 'download', transfer, controller: new AbortController(), isRefused: false, path, folder, replaced: existing && versionOf(existing), mode };
   void run(job);
   announceState();
   return { transfer: transfer.id };
@@ -451,7 +453,7 @@ async function fetchFile(download: Download, running: Running): Promise<void> {
   const target = join(folder, transfer.name);
   const part = join(folder, partName());
   const old = replaced === null ? null : await stat(target).catch(() => null);
-  const file = await open(part, 'wx');
+  const file = await open(part, 'wx', download.mode);
   try {
     // A file that is replaced keeps its permissions. Some file systems have none to set.
     if (old) await file.chmod(old.mode & 0o7777).catch(() => {});
