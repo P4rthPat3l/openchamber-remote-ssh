@@ -31,6 +31,25 @@ test('a host from ~/.ssh/config fills in the form, and one behind a jump host ca
   expect(await page.evaluate(() => window.harness.clipboard)).toEqual([`ssh -i '~/.ssh/shop key' -p ${port} -- deploy@127.0.0.1`]);
 });
 
+test('an SSH agent server hides key and password fields, connects, and copies an ssh command without -i', async ({ page }) => {
+  const { port } = await setup(page);
+  await page.goto('/');
+  await press(page, 'servers-add-button');
+  await fill(page, { host: '127.0.0.1', port: String(port), user: 'deploy', name: 'agent' });
+  await page.getByTestId('server-form-auth-agent').check();
+  await expect(page.getByTestId('server-form-keyPath-input')).toBeHidden();
+  await expect(page.getByTestId('server-form-secret-input')).toBeHidden();
+  await press(page, 'server-form-test-button');
+  await expect(page.getByTestId('server-form-trust')).toContainText('SHA256:');
+  await press(page, 'server-form-trust-confirm-button');
+  await expect(page.getByTestId('server-form-test-result')).toHaveText('Connected to 127.0.0.1 as deploy.');
+  await press(page, 'server-form-save-connect-button');
+  await expect(page.getByTestId('server-status')).toHaveText('Connected');
+  await expect(screen(page)).toContainText('$');
+  await pickFromMenu(page, 'copy');
+  expect(await page.evaluate(() => window.harness.clipboard)).toEqual([`ssh -p ${port} -- deploy@127.0.0.1`]);
+});
+
 test('a saved password signs in without a question, and is never shown again', async ({ page }) => {
   const { port } = await setup(page);
   await page.goto('/');

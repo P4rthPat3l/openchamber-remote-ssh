@@ -2,7 +2,7 @@
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ChangedEvent } from '../../src/contract.ts';
-import { startService, startSshd } from '../service/harness.ts';
+import { startAgent, startService, startSshd } from '../service/harness.ts';
 
 const root = join(import.meta.dirname, '../..');
 
@@ -11,9 +11,11 @@ const script = bundle.outputs[0];
 if (!script) throw new AggregateError(bundle.logs, 'failed to build the harness');
 
 const sshd = await startSshd();
-const service = await startService();
+const agent = await startAgent([sshd.keyPath]);
+const service = await startService(undefined, { agentSocket: agent.socket });
 process.on('SIGTERM', () => {
   service.stop();
+  agent.stop();
   sshd.stop();
   rmSync(service.dataFolder, { recursive: true, force: true });
   process.exit();

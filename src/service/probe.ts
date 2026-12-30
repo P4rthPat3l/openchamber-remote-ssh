@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { Client, utils, type ParsedKey, type SFTPWrapper } from 'ssh2';
 import type { ListAnswer, ProbeAnswer, ProbeListRequest, ProbeStartRequest, StoredServer } from '../contract.ts';
-import { explain, hostKeyOrder, signInWithKey, signInWithPassword, type OnRefused } from './connections.ts';
+import { AGENT_UNAVAILABLE_MESSAGE, agentRefusedMessage, explain, hostKeyOrder, secondStepMessage, signInWithAgent, signInWithKey, signInWithPassword, type OnRefused } from './connections.ts';
+import { agentSocketPath, canReachAgent, CancellableAgent } from './agent.ts';
 import { ServiceError } from './errors.ts';
 import { listThrough } from './files.ts';
 import { readSecret } from './secrets.ts';
@@ -18,9 +19,15 @@ type Trust = { type: string; fingerprint: string; at: number };
 type TrustForTarget = Trust & { host: string; port: number };
 type PendingTrust = { host: string; port: number; type: string; fingerprint: string };
 
+type ProbeCredentials =
+  | { auth: 'password'; password: string }
+  | { auth: 'key'; key: ParsedKey }
+  | { auth: 'agent'; agent: CancellableAgent };
+
 type Probe = {
   probe: string;
   client: Client | null;
+  agent: CancellableAgent | null;
   sftp: Promise<SFTPWrapper> | null;
   isConnected: boolean;
   target: Target | null;
@@ -54,12 +61,14 @@ function touch(probe: Probe) {
 }
 
 function stopClient(probe: Probe) {
-  const { client, sftp } = probe;
+  const { client, sftp, agent } = probe;
   probe.client = null;
+  probe.agent = null;
   probe.isConnected = false;
   probe.sftp = null;
   sftp?.then((channel) => channel.end(), () => {});
   client?.end();
+  agent?.close();
 }
 
 export function closeProbe(id: string): void {
@@ -113,14 +122,14 @@ async function startProbeRun(request: ProbeStartRequest, run: symbol): Promise<P
   }
   const saved = readServers().find((server) => server.id === request.id);
   const target: Target = { host: request.host, port: request.port, user: request.user, auth: request.auth, keyPath: request.keyPath };
-  let password: string | undefined;
-  let key: ParsedKey | undefined;
+  let credentials: ProbeCredentials;
   let credentialKey: string;
   if (request.auth === 'password') {
-    password = await secretValue(request, saved);
+    const password = await secretValue(request, saved);
     if (!password) throw missingSecret('password');
+    credentials = { auth: 'password', password };
     credentialKey = hash('password', password);
-  } else {
+  } else if (request.auth === 'key') {
     const content = await readFile(expandHome(request.keyPath)).catch(() => null);
     if (!content) throw new ServiceError('BAD_FIELD', 'The key was not found.', { keyPath: 'No private key here. Check the path or choose a key.' });
     const isEncrypted = needsPassphrase(content);
@@ -131,14 +140,30 @@ async function startProbeRun(request: ProbeStartRequest, run: symbol): Promise<P
       const message = parsed instanceof Error && isEncrypted ? `The passphrase did not open ${request.keyPath}.` : `${request.keyPath} cannot be used. Choose a private key in Edit server.`;
       return { status: 'failed', title: 'Could not read the key', message };
     }
-    key = parsed;
+    credentials = { auth: 'key', key: parsed };
     credentialKey = hash('key', content.toString('base64'), passphrase ?? '');
+  } else {
+    const socketPath = agentSocketPath();
+    const isReachable = socketPath !== null && await canReachAgent(socketPath);
+    if (!isCurrentRun()) throw new ServiceError('STALE', 'This test was cancelled. Test again.');
+    if (socketPath === null || !isReachable) {
+      const existing = probes.get(request.probe);
+      if (existing) {
+        stopClient(existing);
+        existing.target = null;
+        existing.targetKey = null;
+        existing.credentialKey = null;
+      }
+      return { status: 'failed', title: 'Could not use the SSH agent', message: AGENT_UNAVAILABLE_MESSAGE };
+    }
+    credentials = { auth: 'agent', agent: new CancellableAgent(socketPath) };
+    credentialKey = hash('agent', socketPath);
   }
 
   // A close or another start happened while the key or secret was being read.
   if (!isCurrentRun()) throw new ServiceError('STALE', 'This test was cancelled. Test again.');
 
-  const probe = probes.get(request.probe) ?? { probe: request.probe, client: null, sftp: null, isConnected: false, target: null, targetKey: null, credentialKey: null, trust: null, pending: null, timer: null };
+  const probe = probes.get(request.probe) ?? { probe: request.probe, client: null, agent: null, sftp: null, isConnected: false, target: null, targetKey: null, credentialKey: null, trust: null, pending: null, timer: null };
   probes.set(request.probe, probe);
   touch(probe);
   // Trust belongs to a host and port, not to a user or password.
@@ -156,7 +181,7 @@ async function startProbeRun(request: ProbeStartRequest, run: symbol): Promise<P
   }
 
   const targetKey = hash(JSON.stringify([target.host, target.port, target.user, target.auth, target.keyPath]));
-  if (probe.isConnected && probe.client && probe.target && isSameTarget(probe.target, target) && probe.targetKey === targetKey && probe.credentialKey === credentialKey) {
+  if (target.auth !== 'agent' && probe.isConnected && probe.client && probe.target && isSameTarget(probe.target, target) && probe.targetKey === targetKey && probe.credentialKey === credentialKey) {
     return { status: 'connected' };
   }
 
@@ -164,12 +189,13 @@ async function startProbeRun(request: ProbeStartRequest, run: symbol): Promise<P
   probe.target = target;
   probe.targetKey = targetKey;
   probe.credentialKey = credentialKey;
+  if (credentials.auth === 'agent') probe.agent = credentials.agent;
   const savedTrust = saved && saved.host === target.host && saved.port === target.port ? saved.trust : null;
   const trusted: TrustForTarget | null = probe.trust ?? (savedTrust ? { host: target.host, port: target.port, ...savedTrust } : null);
-  return connectProbe(probe, target, trusted, { password, key });
+  return connectProbe(probe, target, trusted, credentials);
 }
 
-function connectProbe(probe: Probe, target: Target, trusted: TrustForTarget | null, credentials: { password?: string; key?: ParsedKey }): Promise<ProbeAnswer> {
+function connectProbe(probe: Probe, target: Target, trusted: TrustForTarget | null, credentials: ProbeCredentials): Promise<ProbeAnswer> {
   return new Promise((resolve) => {
     const client = new Client();
     probe.client = client;
@@ -189,9 +215,10 @@ function connectProbe(probe: Probe, target: Target, trusted: TrustForTarget | nu
     const fail = (title: string, message: string) => finish({ status: 'failed', title, message });
     const onRefused: OnRefused = (reason) => {
       if (reason === 'not allowed') fail('Could not sign in', `${target.host} does not allow signing in with a password. Choose Private key in Edit server.`);
-      else if (reason === 'more asked') fail('This sign-in is not supported yet', `${target.host} asks for something besides the ${target.auth}, such as a second code.`);
+      else if (reason === 'more asked') fail('This sign-in is not supported yet', secondStepMessage(target.host, target.auth));
       else if (target.auth === 'password') fail('Could not sign in', 'The server did not accept this password.');
-      else fail('Could not sign in', `${target.host} refused the key ${target.keyPath} for the user ${target.user}.`);
+      else if (target.auth === 'key') fail('Could not sign in', `${target.host} refused the key ${target.keyPath} for the user ${target.user}.`);
+      else fail('Could not sign in', agentRefusedMessage(target.host, target.user));
     };
 
     timer = setTimeout(() => {
@@ -200,22 +227,17 @@ function connectProbe(probe: Probe, target: Target, trusted: TrustForTarget | nu
 
     client.on('error', (error) => {
       if (answered) {
-        if (probe.client === client) {
-          probe.client = null;
-          probe.isConnected = false;
-          probe.sftp = null;
-        }
+        if (probe.client === client) stopClient(probe);
         return;
       }
       fail(...explain(error, target));
     });
     client.on('close', () => {
-      if (probe.client === client) {
-        probe.client = null;
-        probe.isConnected = false;
-        probe.sftp = null;
+      if (!answered) {
+        fail(...explain(new Error('The server closed the connection.'), target));
+        return;
       }
-      if (!answered) fail(...explain(new Error('The server closed the connection.'), target));
+      if (probe.client === client) stopClient(probe);
     });
     client.on('ready', () => {
       if (answered || probe.client !== client) return;
@@ -227,7 +249,12 @@ function connectProbe(probe: Probe, target: Target, trusted: TrustForTarget | nu
       resolve({ status: 'connected' });
     });
 
-    const authHandler = credentials.key ? signInWithKey(target.user, credentials.key, onRefused) : signInWithPassword(target.user, credentials.password ?? '', onRefused);
+    const authHandler =
+      credentials.auth === 'key'
+        ? signInWithKey(target.user, credentials.key, onRefused)
+        : credentials.auth === 'agent'
+          ? signInWithAgent(target.user, credentials.agent, onRefused)
+          : signInWithPassword(target.user, credentials.password, onRefused);
     client.connect({
       host: target.host,
       port: target.port,

@@ -15877,6 +15877,11 @@ var require_client = __commonJS(function(exports, module) {
             this.emit("ready");
           },
           USERAUTH_FAILURE: (p, authMethods, partialSuccess) => {
+            if (curAuth.type === "agent" && partialSuccess) {
+              curPartial = partialSuccess;
+              curAuthsLeft = authMethods;
+              return tryNextAuth();
+            }
             if (curAuth.keyAlgos) {
               const oldKeyAlgo = curAuth.keyAlgos[0][0];
               if (debug)
@@ -24731,7 +24736,7 @@ var serverFields = {
   host: line.min(1, "Enter a host name or IP address.").regex(/^[^\s@/-][^\s@/]*$/, "Enter only the host name or IP address."),
   port: number2({ error: "Enter a port from 1 to 65535." }).int("Enter a port from 1 to 65535.").min(1, "Enter a port from 1 to 65535.").max(65535, "Enter a port from 1 to 65535."),
   user: line.min(1, "Enter a user name."),
-  auth: _enum(["key", "password"]),
+  auth: _enum(["key", "password", "agent"]),
   keyPath: line,
   folder: line
 };
@@ -24745,7 +24750,7 @@ var saveRequest = object({
     object({ kind: literal("forget") }),
     object({ kind: literal("set"), value: string2().min(1, "Type it here, or untick Save.") })
   ])
-}).refine(({ auth, keyPath }) => auth === "password" || keyPath, { path: ["keyPath"], message: "Choose a key or type its path.", when: () => true });
+}).refine(({ auth, keyPath }) => auth !== "key" || keyPath, { path: ["keyPath"], message: "Choose a key or type its path.", when: () => true }).refine(({ auth, secret }) => auth !== "agent" || secret.kind !== "set", { path: ["secret"], message: "SSH agent sign-in does not use a password." }).refine(({ auth, keyPath }) => auth !== "agent" || keyPath === "", { path: ["keyPath"], message: "SSH agent sign-in does not use a key file." });
 var probeStartRequest = object({
   id,
   probe: id,
@@ -24756,7 +24761,7 @@ var probeStartRequest = object({
   keyPath: serverFields.keyPath,
   secret: discriminatedUnion("kind", [object({ kind: literal("none") }), object({ kind: literal("saved") }), object({ kind: literal("typed"), value: string2().min(1) })]),
   acceptFingerprint: string2().min(1).nullable().default(null)
-}).refine(({ auth, keyPath }) => auth === "password" || keyPath, { path: ["keyPath"], message: "Choose a key or type its path.", when: () => true });
+}).refine(({ auth, keyPath }) => auth !== "key" || keyPath, { path: ["keyPath"], message: "Choose a key or type its path.", when: () => true });
 var probeListRequest = object({ probe: id, path: string2() });
 var probeCloseRequest = object({ probe: id });
 var serverRequest = object({ id });
@@ -24806,7 +24811,7 @@ var storeSchema = object({
 });
 
 // src/service/connections.ts
-var import_ssh22 = __toESM(require_lib2(), 1);
+var import_ssh23 = __toESM(require_lib2(), 1);
 import { createHash } from "node:crypto";
 import { readFile as readFile2 } from "node:fs/promises";
 
@@ -25314,20 +25319,113 @@ function resizeShell(shell, { viewer, cols, rows, isFocused }) {
   shell.channel.setWindow(rows, cols, 0, 0);
 }
 
+// src/service/agent.ts
+var import_ssh22 = __toESM(require_lib2(), 1);
+import { createConnection } from "node:net";
+function agentSocketPath() {
+  const path = process.env.SSH_AUTH_SOCK;
+  return path ? path : null;
+}
+function canReachAgent(path) {
+  return new Promise((resolve) => {
+    const socket = createConnection(path);
+    let isDone = false;
+    const finish = (isOpen) => {
+      if (isDone)
+        return;
+      isDone = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(isOpen);
+    };
+    const timer = setTimeout(() => finish(false), 1000);
+    socket.once("connect", () => finish(true));
+    socket.once("error", () => finish(false));
+  });
+}
+
+class CancellableAgent extends import_ssh22.BaseAgent {
+  path;
+  requests = new Set;
+  isClosed = false;
+  constructor(path) {
+    super();
+    this.path = path;
+  }
+  request(start, done) {
+    if (this.isClosed) {
+      done(new Error("The SSH agent request was cancelled."));
+      return;
+    }
+    const socket = createConnection(this.path);
+    const protocol = new import_ssh22.AgentProtocol(true);
+    let isFinished = false;
+    const finish = (error, result) => {
+      if (isFinished)
+        return;
+      isFinished = true;
+      this.requests.delete(finish);
+      socket.destroy();
+      protocol.destroy();
+      done(error, result);
+    };
+    this.requests.add(finish);
+    const fail = () => finish(new Error("The SSH agent did not answer."));
+    socket.once("error", fail);
+    socket.once("close", fail);
+    protocol.once("error", fail);
+    protocol.once("close", fail);
+    protocol.pipe(socket).pipe(protocol);
+    start(protocol, (error, result) => finish(error, result));
+  }
+  close() {
+    if (this.isClosed)
+      return;
+    this.isClosed = true;
+    const pending = [...this.requests];
+    this.requests.clear();
+    for (const finish of pending)
+      finish(new Error("The SSH agent request was cancelled."));
+  }
+  getIdentities(callback) {
+    this.request((protocol, finish) => {
+      protocol.getIdentities((error, keys) => finish(error ?? null, keys));
+    }, (error, keys) => callback(error ?? undefined, keys));
+  }
+  sign(pubKey, data, options, callback) {
+    const isOptions = typeof options !== "function";
+    const done = typeof options === "function" ? options : callback;
+    const settings = isOptions ? options : undefined;
+    if (!done)
+      return;
+    this.request((protocol, finish) => {
+      protocol.sign(pubKey, data, settings, (error, signature) => finish(error ?? null, signature));
+    }, (error, signature) => done(error, signature));
+  }
+}
+
 // src/service/connections.ts
 var NOT_SAVED = "The password or passphrase was not saved, because the system keyring did not take it. You will be asked for it when you connect.";
 var NOT_DELETED = "The password or passphrase could not be deleted from the system keyring. Delete it in your system's password app.";
+var AGENT_UNAVAILABLE_MESSAGE = "The SSH agent is not running, or it cannot be reached. Start it and load your key, or choose Private key in Edit server.";
+var agentRefusedMessage = (host, user) => `${host} did not accept any key from the SSH agent for the user ${user}. Load the right key in the agent, or choose Private key in Edit server.`;
+var agentSignMessage = (host) => `The SSH agent did not sign with the key for ${host}. Try again, or choose Private key in Edit server.`;
+var AUTH_NOUN = { key: "the key", password: "the password", agent: "the agent key" };
+var secondStepMessage = (host, auth) => `${host} asks for something besides ${AUTH_NOUN[auth]}, such as a second code.`;
 var entries = new Map;
 function entryOf(id) {
-  const entry = entries.get(id) ?? { connection: { status: "idle" }, client: null, closing: new AbortController, shell: null, sftp: null, keyType: null, typed: null };
+  const entry = entries.get(id) ?? { connection: { status: "idle" }, client: null, agent: null, closing: new AbortController, shell: null, sftp: null, keyType: null, typed: null };
   entries.set(id, entry);
   return entry;
 }
 function settle2(entry, connection) {
-  entry.client?.end();
-  entry.closing.abort();
+  const { client, agent } = entry;
   entry.client = null;
+  entry.agent = null;
   entry.sftp = null;
+  entry.closing.abort();
+  client?.end();
+  agent?.close();
   if (connection.status !== "trust")
     entry.typed = null;
   entry.connection = connection;
@@ -25338,11 +25436,13 @@ function connect(id, typed) {
   const entry = entryOf(id);
   if (entry.client)
     return;
-  const client = new import_ssh22.Client;
+  const client = new import_ssh23.Client;
+  const usableTyped = server.auth === "agent" ? null : typed;
   entry.client = client;
+  entry.agent = null;
   entry.closing = new AbortController;
   entry.shell = null;
-  entry.typed = typed;
+  entry.typed = usableTyped;
   entry.connection = { status: "connecting" };
   announceState();
   const isCurrent = () => entry.client === client;
@@ -25355,11 +25455,13 @@ function connect(id, typed) {
     if (reason === "not allowed")
       fail("Could not sign in", `${server.host} does not allow signing in with a password. Choose Private key in Edit server.`);
     else if (reason === "more asked")
-      fail("This sign-in is not supported yet", `${server.host} asks for something besides the ${server.auth}, such as a second code.`);
+      fail("This sign-in is not supported yet", secondStepMessage(server.host, server.auth));
     else if (server.auth === "password")
       stop({ status: "secret", isWrong: true });
-    else
+    else if (server.auth === "key")
       fail("Could not sign in", `${server.host} refused the key ${server.keyPath} for the user ${server.user}.`);
+    else
+      fail("Could not sign in", agentRefusedMessage(server.host, server.user));
   };
   const drop = (error) => {
     if (entry.connection.status === "connected")
@@ -25388,13 +25490,25 @@ function connect(id, typed) {
       fail("Could not open a terminal", `${server.host} did not start a terminal for the user ${server.user}. ${messageOf(error)}`);
       return;
     }
-    if (typed)
-      await keepTyped(server, typed).catch(() => warn(NOT_SAVED));
+    if (usableTyped)
+      await keepTyped(server, usableTyped).catch(() => warn(NOT_SAVED));
   });
   (async () => {
-    const getSecret = async () => typed?.value ?? (server.hasSecret ? await readSecret(id) : null);
+    const getSecret = async () => usableTyped?.value ?? (server.hasSecret ? await readSecret(id) : null);
     let authHandler;
-    if (server.auth === "password") {
+    if (server.auth === "agent") {
+      const socketPath = agentSocketPath();
+      if (!socketPath)
+        return fail("Could not use the SSH agent", AGENT_UNAVAILABLE_MESSAGE);
+      const isReachable = await canReachAgent(socketPath);
+      if (!isCurrent())
+        return;
+      if (!isReachable)
+        return fail("Could not use the SSH agent", AGENT_UNAVAILABLE_MESSAGE);
+      const agent = new CancellableAgent(socketPath);
+      entry.agent = agent;
+      authHandler = signInWithAgent(server.user, agent, onRefused);
+    } else if (server.auth === "password") {
       const password = await getSecret();
       if (password === null)
         return stop({ status: "secret", isWrong: false });
@@ -25406,7 +25520,7 @@ function connect(id, typed) {
       const passphrase = needsPassphrase(content) ? await getSecret() : undefined;
       if (passphrase === null)
         return stop({ status: "secret", isWrong: false });
-      const key = import_ssh22.utils.parseKey(content, passphrase);
+      const key = import_ssh23.utils.parseKey(content, passphrase);
       if (key instanceof Error && passphrase !== undefined)
         return stop({ status: "secret", isWrong: true });
       if (key instanceof Error || !key.isPrivateKey())
@@ -25460,6 +25574,15 @@ function signInWithKey(username, key, onRefused) {
       return onRefused(isPartial ? "more asked" : "wrong");
     isOffered = true;
     next({ type: "publickey", username, key });
+  };
+}
+function signInWithAgent(username, agent, onRefused) {
+  let isOffered = false;
+  return (_left, isPartial, next) => {
+    if (isOffered)
+      return onRefused(isPartial ? "more asked" : "wrong");
+    isOffered = true;
+    next({ type: "agent", username, agent });
   };
 }
 function signInWithPassword(username, password, onRefused) {
@@ -25525,7 +25648,11 @@ function openShellOf(id, shellId) {
     throw new ServiceError("STALE", "This terminal has ended.");
   return shellOf(id, shellId);
 }
-function explain(error, { host, port }) {
+function explain(error, { host, port, user, auth }) {
+  if (error.level === "agent")
+    return ["Could not use the SSH agent", agentSignMessage(host)];
+  if (auth === "agent" && /^Too many authentication failures$/i.test(error.message))
+    return ["Could not sign in", agentRefusedMessage(host, user)];
   if (error.code === "ENOTFOUND" || error.code === "EAI_AGAIN") {
     return ["Could not find the server", `No server is known as ${host}. Check the spelling and your network.`];
   }
@@ -25952,7 +26079,7 @@ async function listLocal(asked) {
 }
 
 // src/service/probe.ts
-var import_ssh23 = __toESM(require_lib2(), 1);
+var import_ssh24 = __toESM(require_lib2(), 1);
 import { createHash as createHash3 } from "node:crypto";
 import { readFile as readFile3 } from "node:fs/promises";
 var CONNECT_TIMEOUT = 8000;
@@ -25976,12 +26103,14 @@ function touch(probe) {
   probe.timer.unref();
 }
 function stopClient(probe) {
-  const { client, sftp } = probe;
+  const { client, sftp, agent } = probe;
   probe.client = null;
+  probe.agent = null;
   probe.isConnected = false;
   probe.sftp = null;
   sftp?.then((channel) => channel.end(), () => {});
   client?.end();
+  agent?.close();
 }
 function closeProbe(id) {
   runs.delete(id);
@@ -26036,15 +26165,15 @@ async function startProbeRun(request, run) {
   }
   const saved = readServers().find((server) => server.id === request.id);
   const target = { host: request.host, port: request.port, user: request.user, auth: request.auth, keyPath: request.keyPath };
-  let password;
-  let key;
+  let credentials;
   let credentialKey;
   if (request.auth === "password") {
-    password = await secretValue(request, saved);
+    const password = await secretValue(request, saved);
     if (!password)
       throw missingSecret("password");
+    credentials = { auth: "password", password };
     credentialKey = hash("password", password);
-  } else {
+  } else if (request.auth === "key") {
     const content = await readFile3(expandHome(request.keyPath)).catch(() => null);
     if (!content)
       throw new ServiceError("BAD_FIELD", "The key was not found.", { keyPath: "No private key here. Check the path or choose a key." });
@@ -26052,17 +26181,34 @@ async function startProbeRun(request, run) {
     const passphrase = isEncrypted ? await secretValue(request, saved) : undefined;
     if (isEncrypted && !passphrase)
       throw missingSecret("key");
-    const parsed = import_ssh23.utils.parseKey(content, passphrase);
+    const parsed = import_ssh24.utils.parseKey(content, passphrase);
     if (parsed instanceof Error || !parsed.isPrivateKey()) {
       const message = parsed instanceof Error && isEncrypted ? `The passphrase did not open ${request.keyPath}.` : `${request.keyPath} cannot be used. Choose a private key in Edit server.`;
       return { status: "failed", title: "Could not read the key", message };
     }
-    key = parsed;
+    credentials = { auth: "key", key: parsed };
     credentialKey = hash("key", content.toString("base64"), passphrase ?? "");
+  } else {
+    const socketPath = agentSocketPath();
+    const isReachable = socketPath !== null && await canReachAgent(socketPath);
+    if (!isCurrentRun())
+      throw new ServiceError("STALE", "This test was cancelled. Test again.");
+    if (socketPath === null || !isReachable) {
+      const existing = probes.get(request.probe);
+      if (existing) {
+        stopClient(existing);
+        existing.target = null;
+        existing.targetKey = null;
+        existing.credentialKey = null;
+      }
+      return { status: "failed", title: "Could not use the SSH agent", message: AGENT_UNAVAILABLE_MESSAGE };
+    }
+    credentials = { auth: "agent", agent: new CancellableAgent(socketPath) };
+    credentialKey = hash("agent", socketPath);
   }
   if (!isCurrentRun())
     throw new ServiceError("STALE", "This test was cancelled. Test again.");
-  const probe = probes.get(request.probe) ?? { probe: request.probe, client: null, sftp: null, isConnected: false, target: null, targetKey: null, credentialKey: null, trust: null, pending: null, timer: null };
+  const probe = probes.get(request.probe) ?? { probe: request.probe, client: null, agent: null, sftp: null, isConnected: false, target: null, targetKey: null, credentialKey: null, trust: null, pending: null, timer: null };
   probes.set(request.probe, probe);
   touch(probe);
   if (probe.trust && (probe.trust.host !== target.host || probe.trust.port !== target.port))
@@ -26078,20 +26224,22 @@ async function startProbeRun(request, run) {
     probe.pending = null;
   }
   const targetKey = hash(JSON.stringify([target.host, target.port, target.user, target.auth, target.keyPath]));
-  if (probe.isConnected && probe.client && probe.target && isSameTarget(probe.target, target) && probe.targetKey === targetKey && probe.credentialKey === credentialKey) {
+  if (target.auth !== "agent" && probe.isConnected && probe.client && probe.target && isSameTarget(probe.target, target) && probe.targetKey === targetKey && probe.credentialKey === credentialKey) {
     return { status: "connected" };
   }
   stopClient(probe);
   probe.target = target;
   probe.targetKey = targetKey;
   probe.credentialKey = credentialKey;
+  if (credentials.auth === "agent")
+    probe.agent = credentials.agent;
   const savedTrust = saved && saved.host === target.host && saved.port === target.port ? saved.trust : null;
   const trusted = probe.trust ?? (savedTrust ? { host: target.host, port: target.port, ...savedTrust } : null);
-  return connectProbe(probe, target, trusted, { password, key });
+  return connectProbe(probe, target, trusted, credentials);
 }
 function connectProbe(probe, target, trusted, credentials) {
   return new Promise((resolve) => {
-    const client = new import_ssh23.Client;
+    const client = new import_ssh24.Client;
     probe.client = client;
     probe.isConnected = false;
     let answered = false;
@@ -26115,34 +26263,32 @@ function connectProbe(probe, target, trusted, credentials) {
       if (reason === "not allowed")
         fail("Could not sign in", `${target.host} does not allow signing in with a password. Choose Private key in Edit server.`);
       else if (reason === "more asked")
-        fail("This sign-in is not supported yet", `${target.host} asks for something besides the ${target.auth}, such as a second code.`);
+        fail("This sign-in is not supported yet", secondStepMessage(target.host, target.auth));
       else if (target.auth === "password")
         fail("Could not sign in", "The server did not accept this password.");
-      else
+      else if (target.auth === "key")
         fail("Could not sign in", `${target.host} refused the key ${target.keyPath} for the user ${target.user}.`);
+      else
+        fail("Could not sign in", agentRefusedMessage(target.host, target.user));
     };
     timer = setTimeout(() => {
       fail("Could not reach the server", `${target.host} did not answer on port ${target.port}. Check the address, your network and any VPN.`);
     }, CONNECT_TIMEOUT);
     client.on("error", (error) => {
       if (answered) {
-        if (probe.client === client) {
-          probe.client = null;
-          probe.isConnected = false;
-          probe.sftp = null;
-        }
+        if (probe.client === client)
+          stopClient(probe);
         return;
       }
       fail(...explain(error, target));
     });
     client.on("close", () => {
-      if (probe.client === client) {
-        probe.client = null;
-        probe.isConnected = false;
-        probe.sftp = null;
-      }
-      if (!answered)
+      if (!answered) {
         fail(...explain(new Error("The server closed the connection."), target));
+        return;
+      }
+      if (probe.client === client)
+        stopClient(probe);
     });
     client.on("ready", () => {
       if (answered || probe.client !== client)
@@ -26155,7 +26301,7 @@ function connectProbe(probe, target, trusted, credentials) {
       probe.pending = null;
       resolve({ status: "connected" });
     });
-    const authHandler = credentials.key ? signInWithKey(target.user, credentials.key, onRefused) : signInWithPassword(target.user, credentials.password ?? "", onRefused);
+    const authHandler = credentials.auth === "key" ? signInWithKey(target.user, credentials.key, onRefused) : credentials.auth === "agent" ? signInWithAgent(target.user, credentials.agent, onRefused) : signInWithPassword(target.user, credentials.password, onRefused);
     client.connect({
       host: target.host,
       port: target.port,

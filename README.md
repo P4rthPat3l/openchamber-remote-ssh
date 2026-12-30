@@ -9,6 +9,7 @@ An OpenChamber extension that adds an SSH terminal and file browser to the right
 - OpenChamber 2.12.0 or later
 - Linux
 - `libsecret-tools` to save passwords and passphrases: `sudo apt install libsecret-tools`. Without it, the password or passphrase is asked for on each connection.
+- For SSH agent sign-in, a running SSH agent with your key loaded.
 
 ## Install
 
@@ -20,7 +21,7 @@ An OpenChamber extension that adds an SSH terminal and file browser to the right
 
 | Area | What you can do |
 | --- | --- |
-| Servers | Add, edit, group and remove saved servers. Hosts from `~/.ssh/config` are suggested while you type. A server can be shown in one project or in All projects. |
+| Servers | Add, edit, group and remove saved servers. Sign in with a key file, a password, or a key held in your SSH agent. Hosts from `~/.ssh/config` are suggested while you type. A server can be shown in one project or in All projects. |
 | Connection test | Test the host, sign-in and key from the form, and pick a remote folder, before saving. A new host asks you to trust its fingerprint before any password is sent. |
 | Terminal | Open a full interactive shell in the server's folder. It keeps running when you leave the panel or reload the window. Ctrl+F searches the scrollback. Zoom, clear or save the scrollback. |
 | Files | Browse folders, filter by name, edit and save text files, rename, create files and folders, and delete. Hidden files are listed, folders first. |
@@ -32,7 +33,7 @@ An OpenChamber extension that adds an SSH terminal and file browser to the right
 
 1. Press Add server, or the `+` on a group.
 2. Type a host. Matching hosts from `~/.ssh/config` appear. Choosing one fills in the host, port, user and key.
-3. Choose Private key or Password. A key kept outside `~/.ssh` is typed as a path. The passphrase field appears only when the key has one.
+3. Choose Private key, Password or SSH agent. A key kept outside `~/.ssh` is typed as a path. The passphrase field appears only when the key has one. SSH agent uses the keys loaded in your SSH agent and asks for no key file or passphrase.
 4. Press Test connection to check the values without saving. Compare a new host's fingerprint, then press Trust and test. Saving after a trusted test keeps that fingerprint.
 5. Press the folder button beside Folder on the server to pick a folder. It lists only folders, with Up, Home and Use this folder.
 6. Press Save or Save and connect. On the first connection without a test, compare the fingerprint with your hosting provider's and press Trust and connect. Tick Save password to keep the password or passphrase in the system keyring.
@@ -85,7 +86,7 @@ Mistakes are checked when you press Save and shown under each field.
 
 This release is manual only: the extension gives agents no tools and sends nothing to a chat. Planned additions, in rough order:
 
-- SSH agent and jump hosts.
+- Jump hosts.
 - More than one terminal for a server.
 - macOS and Windows.
 - Agent access, chosen for each server. A new server starts with Read files allowed, and Ask each time is available.
@@ -116,7 +117,8 @@ Remote SSH has no analytics and no server of its own. It contacts a server only 
 
 ## Limits
 
-- No jump hosts, SSH agent or second sign-in code.
+- No jump hosts or second sign-in code.
+- SSH agent sign-in uses the agent named by `SSH_AUTH_SOCK` on Linux and tries its keys in the agent's order. There is no key picker. An agent with many keys can exhaust a server's sign-in attempt limit, and FIDO/U2F security keys are not supported.
 - Test connection and Browse folders give up after 8 seconds. A saved password or passphrase that cannot be read in 3 seconds is asked for in the form for that test. A test does not save anything.
 - One terminal for each server.
 - A text file up to 1 MB opens to read and edit. A save that would grow it beyond 1 MB is refused.
@@ -132,7 +134,7 @@ Remote SSH has no analytics and no server of its own. It contacts a server only 
 
 ## Development
 
-The tests need Docker, Node, `ssh-keygen` and Playwright's Chromium (`bunx playwright install chromium`).
+The tests need Docker, Node, `ssh-keygen`, `ssh-agent`, `ssh-add` and Playwright's Chromium (`bunx playwright install chromium`).
 
 | Command | What it does |
 | --- | --- |

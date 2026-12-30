@@ -53,7 +53,7 @@ export function ServerForm(props: {
   const [test, setTest] = useState<TestState>();
   const [isPicking, setIsPicking] = useState(false);
   const [{ hosts, keys }, setSuggestions] = useState<SuggestionsAnswer>({ hosts: [], keys: [] });
-  const isEncrypted = useIsEncrypted(host, values.keyPath, keys);
+  const isEncrypted = useIsEncrypted(host, auth === 'key' ? values.keyPath : '', keys);
 
   useEffect(() => {
     // The form works without suggestions, so a failure needs no message.
@@ -99,10 +99,10 @@ export function ServerForm(props: {
   const port = Number(values.port);
   // The service forgets the saved one with any of these, because it was saved for them.
   const isSame =
-    server !== undefined && server.host === values.host.trim() && server.port === port && server.user === values.user.trim() && server.auth === auth && (auth === 'password' || server.keyPath === values.keyPath.trim());
+    server !== undefined && server.host === values.host.trim() && server.port === port && server.user === values.user.trim() && server.auth === auth && (auth !== 'key' || server.keyPath === values.keyPath.trim());
   const hasKept = isSame && server.hasSecret;
   // A key with a saved passphrase needs one, also before it was looked at.
-  const hasSecretField = auth === 'password' || isEncrypted || hasKept;
+  const hasSecretField = auth === 'password' || (auth === 'key' && (isEncrypted || hasKept));
   const isKept = hasKept && !values.secret;
   const isStored = hasSecretField && isSecretSaved && props.canSaveSecrets;
   const isTesting = test?.status === 'testing';
@@ -244,6 +244,7 @@ export function ServerForm(props: {
           options={[
             { value: 'key', label: 'Private key' },
             { value: 'password', label: 'Password' },
+            { value: 'agent', label: 'SSH agent' },
           ]}
           onChange={(next) => {
             setAuth(next);

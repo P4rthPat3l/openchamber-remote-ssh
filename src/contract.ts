@@ -10,8 +10,8 @@ const serverFields = {
   host: line.min(1, 'Enter a host name or IP address.').regex(/^[^\s@/-][^\s@/]*$/, 'Enter only the host name or IP address.'),
   port: z.number({ error: 'Enter a port from 1 to 65535.' }).int('Enter a port from 1 to 65535.').min(1, 'Enter a port from 1 to 65535.').max(65535, 'Enter a port from 1 to 65535.'),
   user: line.min(1, 'Enter a user name.'),
-  auth: z.enum(['key', 'password']),
-  /** Empty for a password. */
+  auth: z.enum(['key', 'password', 'agent']),
+  /** Empty for a password or SSH agent. */
   keyPath: line,
   /** Where Terminal and Files open. Empty is the home folder. */
   folder: line,
@@ -31,7 +31,9 @@ export const saveRequest = z
     ]),
   })
   // Checked together with the other fields, so all mistakes show at once.
-  .refine(({ auth, keyPath }) => auth === 'password' || keyPath, { path: ['keyPath'], message: 'Choose a key or type its path.', when: () => true });
+  .refine(({ auth, keyPath }) => auth !== 'key' || keyPath, { path: ['keyPath'], message: 'Choose a key or type its path.', when: () => true })
+  .refine(({ auth, secret }) => auth !== 'agent' || secret.kind !== 'set', { path: ['secret'], message: 'SSH agent sign-in does not use a password.' })
+  .refine(({ auth, keyPath }) => auth !== 'agent' || keyPath === '', { path: ['keyPath'], message: 'SSH agent sign-in does not use a key file.' });
 export const probeStartRequest = z
   .object({
     id,
@@ -44,7 +46,7 @@ export const probeStartRequest = z
     secret: z.discriminatedUnion('kind', [z.object({ kind: z.literal('none') }), z.object({ kind: z.literal('saved') }), z.object({ kind: z.literal('typed'), value: z.string().min(1) })]),
     acceptFingerprint: z.string().min(1).nullable().default(null),
   })
-  .refine(({ auth, keyPath }) => auth === 'password' || keyPath, { path: ['keyPath'], message: 'Choose a key or type its path.', when: () => true });
+  .refine(({ auth, keyPath }) => auth !== 'key' || keyPath, { path: ['keyPath'], message: 'Choose a key or type its path.', when: () => true });
 export const probeListRequest = z.object({ probe: id, path: z.string() });
 export const probeCloseRequest = z.object({ probe: id });
 export const serverRequest = z.object({ id });

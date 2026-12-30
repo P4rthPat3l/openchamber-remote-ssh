@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import ssh2, { type AuthContext } from 'ssh2';
-import type { ChangeAnswer, KeyAnswer, SaveRequest, Server, SuggestionsAnswer } from '../../src/contract.ts';
-import { startService, startSshd, stopServices, temporaryFolder, type Service, type Sshd } from './harness.ts';
+import type { ChangeAnswer, KeyAnswer, SaveRequest, Server, State, SuggestionsAnswer } from '../../src/contract.ts';
+import { startAgent, startFakeAgent, startSecondStepServer, startService, startSshd, stopServices, temporaryFolder, type Service, type Sshd } from './harness.ts';
 
 const PASSWORD = 'correct horse';
 let sshd: Sshd;
@@ -31,6 +32,7 @@ async function signIn(id: string, secret: Parameters<Service['connect']>[1] = nu
 }
 
 const kept = (id: string) => (readdirSync(service.keyring).includes(id) ? readFileSync(join(service.keyring, id), 'utf8') : null);
+const keptIn = (target: Service, id: string) => (readdirSync(target.keyring).includes(id) ? readFileSync(join(target.keyring, id), 'utf8') : null);
 const within = async (isDone: () => unknown) => {
   for (const start = Date.now(); !(await isDone()); await Bun.sleep(20)) if (Date.now() - start > 5000) throw new Error('it did not happen');
 };
@@ -273,4 +275,316 @@ test('a list saved by version 0.1.0 is still read', async () => {
   const later = await startService(folder);
   expect(await later.server('old')).toMatchObject({ auth: 'key', hasSecret: false });
   later.stop();
+});
+
+const agentFields = (id: string, port: number, extra: Partial<SaveRequest> = {}): Partial<SaveRequest> & Pick<SaveRequest, 'id'> => ({
+  id,
+  port,
+  user: 'deploy',
+  auth: 'agent',
+  keyPath: '',
+  secret: { kind: 'forget' },
+  ...extra,
+});
+
+const makeKey = () => {
+  const folder = temporaryFolder();
+  const path = join(folder, 'bad');
+  const result = spawnSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', path], { encoding: 'utf8' });
+  if (result.status !== 0) throw new Error(`ssh-keygen failed: ${result.stderr}`);
+  return { path, stop: () => rmSync(folder, { recursive: true, force: true }) };
+};
+
+async function withAgentService(socket: string, body: (service: Service) => Promise<void>) {
+  const service = await startService(temporaryFolder(), { agentSocket: socket });
+  try {
+    await body(service);
+  } finally {
+    service.stop();
+    rmSync(service.dataFolder, { recursive: true, force: true });
+  }
+}
+
+const connectTrusted = async (target: Service, id: string, secret: Parameters<Service['connect']>[1] = null): Promise<Server> => {
+  await target.connect(id, secret);
+  const first = await target.settled(id);
+  if (first.connection.status === 'trust') await target.post('/trust', { id, fingerprint: first.connection.fingerprint });
+  return target.settled(id);
+};
+
+const countAttempts = () => sshd.log().match(/Accepted|Failed|Postponed/g)?.length ?? 0;
+
+test('an SSH agent signs in, runs a command, lists files, and cannot be reached from the remote shell', async () => {
+  const agent = await startAgent([sshd.keyPath]);
+  try {
+    await withAgentService(agent.socket, async (agentService) => {
+      await agentService.save(agentFields('real-agent', sshd.port));
+      const before = countAttempts();
+      await agentService.connect('real-agent');
+      const question = await agentService.settled('real-agent');
+      expect(question.connection.status).toBe('trust');
+      expect(countAttempts()).toBe(before);
+      await agentService.post('/trust', { id: 'real-agent', fingerprint: question.connection.status === 'trust' ? question.connection.fingerprint : '' });
+      const connected = await agentService.settled('real-agent', 'connected');
+      expect(connected).toMatchObject({ auth: 'agent', keyPath: '', hasSecret: false });
+      expect(countAttempts()).toBeGreaterThan(before);
+      const shell = connected.shell?.id ?? '';
+      await agentService.type('real-agent', shell, "printf 'env-%s\\n' \"${SSH_AUTH_SOCK:-none}\"\r");
+      expect(await agentService.output('real-agent', shell, /env-none/)).toContain('env-none');
+      const listing = await agentService.post<{ path: string }>('/files/list', { id: 'real-agent', path: '/home/deploy' });
+      expect(listing.status).toBe(200);
+      expect(listing.body.path).toBe('/home/deploy');
+      expect(keptIn(agentService, 'real-agent')).toBeNull();
+    });
+  } finally {
+    agent.stop();
+  }
+});
+
+test('no agent request is made before host trust, and a controlled agent signs once trusted', async () => {
+  const agent = await startFakeAgent({ keys: [sshd.keyPath] });
+  try {
+    await withAgentService(agent.socket, async (agentService) => {
+      await agentService.save(agentFields('trusted-agent', sshd.port));
+      await agentService.connect('trusted-agent');
+      const question = await agentService.settled('trusted-agent');
+      expect(question.connection.status).toBe('trust');
+      expect({ identities: agent.identityRequests, signs: agent.signRequests }).toEqual({ identities: 0, signs: 0 });
+      await agentService.post('/trust', { id: 'trusted-agent', fingerprint: question.connection.status === 'trust' ? question.connection.fingerprint : '' });
+      const connected = await agentService.settled('trusted-agent', 'connected');
+      expect(connected.connection.status).toBe('connected');
+      expect(agent.identityRequests).toBeGreaterThan(0);
+      expect(agent.signRequests).toBeGreaterThan(0);
+    });
+  } finally {
+    agent.stop();
+  }
+});
+
+test('an empty agent and an agent with only a refused key fail with the same message', async () => {
+  const bad = makeKey();
+  const agent = await startFakeAgent({ keys: [] });
+  try {
+    await withAgentService(agent.socket, async (agentService) => {
+      await agentService.save(agentFields('no-agent-key', sshd.port));
+      const empty = await connectTrusted(agentService, 'no-agent-key');
+      expect(empty.connection).toEqual({
+        status: 'failed',
+        title: 'Could not sign in',
+        message: '127.0.0.1 did not accept any key from the SSH agent for the user deploy. Load the right key in the agent, or choose Private key in Edit server.',
+      });
+      expect(agent.identityRequests).toBeGreaterThan(0);
+      agent.setKeys([bad.path]);
+      await agentService.connect('no-agent-key');
+      const refused = await agentService.settled('no-agent-key', 'failed');
+      expect(refused.connection).toEqual({
+        status: 'failed',
+        title: 'Could not sign in',
+        message: '127.0.0.1 did not accept any key from the SSH agent for the user deploy. Load the right key in the agent, or choose Private key in Edit server.',
+      });
+      expect(agent.signRequests).toBe(0);
+      expect(keptIn(agentService, 'no-agent-key')).toBeNull();
+    });
+  } finally {
+    agent.stop();
+    bad.stop();
+  }
+});
+
+test('a missing or unreachable agent socket fails before host trust with the agent message', async () => {
+  const folder = temporaryFolder();
+  try {
+    for (const agentSocket of ['', join(folder, 'missing.sock')]) {
+      await withAgentService(agentSocket, async (agentService) => {
+        await agentService.save(agentFields('missing-agent', sshd.port));
+        const failed = await connectTrusted(agentService, 'missing-agent');
+        expect(failed.connection).toEqual({
+          status: 'failed',
+          title: 'Could not use the SSH agent',
+          message: 'The SSH agent is not running, or it cannot be reached. Start it and load your key, or choose Private key in Edit server.',
+        });
+        expect(await agentService.server('missing-agent')).toMatchObject({ trust: null });
+      });
+    }
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test('an agent that refuses to sign fails with the agent message, not the generic connection error', async () => {
+  const agent = await startFakeAgent({ keys: [sshd.keyPath], sign: 'refuse' });
+  try {
+    await withAgentService(agent.socket, async (agentService) => {
+      await agentService.save(agentFields('refusing-agent', sshd.port));
+      const failed = await connectTrusted(agentService, 'refusing-agent');
+      expect(agent.signRequests).toBeGreaterThan(0);
+      expect(failed.connection).toEqual({
+        status: 'failed',
+        title: 'Could not use the SSH agent',
+        message: 'The SSH agent did not sign with the key for 127.0.0.1. Try again, or choose Private key in Edit server.',
+      });
+    });
+  } finally {
+    agent.stop();
+  }
+});
+
+test('cancelling a held signing request closes its agent socket and a new attempt stays connected', async () => {
+  const agent = await startFakeAgent({ keys: [sshd.keyPath] });
+  try {
+    await withAgentService(agent.socket, async (agentService) => {
+      await agentService.save(agentFields('held-sign', sshd.port));
+      expect((await connectTrusted(agentService, 'held-sign')).connection.status).toBe('connected');
+      await agentService.post('/disconnect', { id: 'held-sign' });
+      expect((await agentService.settled('held-sign')).connection.status).toBe('idle');
+      agent.setSign('hold');
+      const signsBefore = agent.signRequests;
+      await agentService.connect('held-sign');
+      await within(() => agent.signRequests > signsBefore);
+      expect(agent.signRequests).toBe(signsBefore + 1);
+      expect((await agentService.server('held-sign')).connection.status).toBe('connecting');
+      await agentService.post('/disconnect', { id: 'held-sign' });
+      expect((await agentService.settled('held-sign')).connection.status).toBe('idle');
+      await within(() => agent.openSockets === 0);
+      agent.release();
+      agent.setSign('ok');
+      expect((await connectTrusted(agentService, 'held-sign')).connection.status).toBe('connected');
+      await Bun.sleep(100);
+      expect((await agentService.server('held-sign')).connection.status).toBe('connected');
+      await within(() => agent.openSockets === 0);
+    });
+  } finally {
+    agent.stop();
+  }
+});
+
+test('cancelling a held identity request closes it and late agent callbacks cannot alter a new attempt', async () => {
+  const agent = await startFakeAgent({ keys: [sshd.keyPath], identities: 'hold' });
+  try {
+    await withAgentService(agent.socket, async (agentService) => {
+      await agentService.save(agentFields('held-identity', sshd.port));
+      await agentService.connect('held-identity');
+      const question = await agentService.settled('held-identity');
+      expect(question.connection.status).toBe('trust');
+      await agentService.post('/trust', { id: 'held-identity', fingerprint: question.connection.status === 'trust' ? question.connection.fingerprint : '' });
+      await within(() => agent.identityRequests > 0);
+      expect((await agentService.server('held-identity')).connection.status).toBe('connecting');
+      await agentService.post('/disconnect', { id: 'held-identity' });
+      expect((await agentService.settled('held-identity')).connection.status).toBe('idle');
+      await within(() => agent.openSockets === 0);
+      agent.setIdentities('ok');
+      const connected = await connectTrusted(agentService, 'held-identity');
+      expect(connected.connection.status).toBe('connected');
+      const requests = agent.signRequests;
+      agent.release();
+      await Bun.sleep(100);
+      expect((await agentService.server('held-identity')).connection.status).toBe('connected');
+      expect(agent.signRequests).toBe(requests);
+      await within(() => agent.openSockets === 0);
+    });
+  } finally {
+    agent.stop();
+  }
+});
+
+test('with the pinned patch a signed agent key followed by a second step reports the second-code message and stops offering keys', async () => {
+  const bad = makeKey();
+  const agent = await startFakeAgent({ keys: [sshd.keyPath, bad.path] });
+  const server = await startSecondStepServer();
+  try {
+    await withAgentService(agent.socket, async (agentService) => {
+      await agentService.save(agentFields('second-step', server.port));
+      const failed = await connectTrusted(agentService, 'second-step');
+      expect(failed.connection).toEqual({
+        status: 'failed',
+        title: 'This sign-in is not supported yet',
+        message: '127.0.0.1 asks for something besides the agent key, such as a second code.',
+      });
+      expect(agent.signRequests).toBe(1);
+      expect(server.state).toEqual({ queries: 1, signed: 1, prompts: 0 });
+    });
+  } finally {
+    server.stop();
+    agent.stop();
+    bad.stop();
+  }
+});
+
+test('too many agent keys answered by an OpenSSH disconnect still reports the no-key message', async () => {
+  const bad = makeKey();
+  const limited = await startSshd({ sshdArgs: ['-o', 'MaxAuthTries=1'] });
+  const agent = await startFakeAgent({ keys: [bad.path, limited.keyPath] });
+  try {
+    await withAgentService(agent.socket, async (agentService) => {
+      await agentService.save(agentFields('attempt-limit', limited.port));
+      const failed = await connectTrusted(agentService, 'attempt-limit');
+      expect(failed.connection).toEqual({
+        status: 'failed',
+        title: 'Could not sign in',
+        message: '127.0.0.1 did not accept any key from the SSH agent for the user deploy. Load the right key in the agent, or choose Private key in Edit server.',
+      });
+    });
+  } finally {
+    agent.stop();
+    limited.stop();
+    bad.stop();
+  }
+});
+
+test('agent servers refuse direct secrets and key paths, and switching to agent clears the saved secret', async () => {
+  const bad = makeKey();
+  const agent = await startFakeAgent({ keys: [sshd.keyPath] });
+  try {
+    await withAgentService(agent.socket, async (agentService) => {
+      await agentService.save(admin('switch-agent', { secret: { kind: 'set', value: PASSWORD } }));
+      expect(keptIn(agentService, 'switch-agent')).toBe(PASSWORD);
+      const switched = await agentService.save(agentFields('switch-agent', sshd.port));
+      expect(switched.status).toBe(200);
+      expect((await agentService.server('switch-agent')).hasSecret).toBe(false);
+      expect(keptIn(agentService, 'switch-agent')).toBeNull();
+
+      const withSecret = await agentService.save(agentFields('bad-secret', sshd.port, { secret: { kind: 'set', value: 'x' } }));
+      expect(withSecret.status).toBe(400);
+      expect(withSecret.body.error?.code).toBe('BAD_FIELD');
+      expect(withSecret.body.error?.fields).toEqual({ secret: 'SSH agent sign-in does not use a password.' });
+      const withPath = await agentService.save(agentFields('bad-path', sshd.port, { keyPath: '/tmp/not-used' }));
+      expect(withPath.status).toBe(400);
+      expect(withPath.body.error?.code).toBe('BAD_FIELD');
+      expect(withPath.body.error?.fields).toEqual({ keyPath: 'SSH agent sign-in does not use a key file.' });
+
+      await agentService.save(agentFields('typed-secret', sshd.port));
+      const connected = await connectTrusted(agentService, 'typed-secret', { value: 'must not be stored', isSaved: true });
+      expect(connected.connection.status).toBe('connected');
+      expect((await agentService.server('typed-secret')).hasSecret).toBe(false);
+      expect(keptIn(agentService, 'typed-secret')).toBeNull();
+      const saved = readFileSync(join(agentService.dataFolder, 'servers.json'), 'utf8');
+      expect(saved).not.toContain('must not be stored');
+      const state = await agentService.post<State>('/state', { directory: null });
+      expect(JSON.stringify(state.body)).not.toContain('must not be stored');
+    });
+  } finally {
+    agent.stop();
+    bad.stop();
+  }
+});
+
+test('an agent server stays connectable after a service restart', async () => {
+  const folder = temporaryFolder();
+  const agent = await startFakeAgent({ keys: [sshd.keyPath] });
+  try {
+    const first = await startService(folder, { agentSocket: agent.socket });
+    await first.save(agentFields('restart-agent', sshd.port));
+    expect((await connectTrusted(first, 'restart-agent')).connection.status).toBe('connected');
+    first.stop();
+    const second = await startService(folder, { agentSocket: agent.socket });
+    try {
+      await second.connect('restart-agent');
+      expect((await second.settled('restart-agent', 'connected')).connection.status).toBe('connected');
+    } finally {
+      second.stop();
+    }
+  } finally {
+    agent.stop();
+    rmSync(folder, { recursive: true, force: true });
+  }
 });

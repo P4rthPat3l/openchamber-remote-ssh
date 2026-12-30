@@ -1,0 +1,17 @@
+diff --git a/lib/client.js b/lib/client.js
+index 2ee388eaf2424e6e7ccf534d6b5fff9f807bead1..823dee6f9714264faf712b8cf8d460dee74ff43d 100644
+--- a/lib/client.js
++++ b/lib/client.js
+@@ -370,6 +370,12 @@ class Client extends EventEmitter {
+           this.emit('ready');
+         },
+         USERAUTH_FAILURE: (p, authMethods, partialSuccess) => {
++          if (curAuth.type === 'agent' && partialSuccess) {
++            curPartial = partialSuccess;
++            curAuthsLeft = authMethods;
++            return tryNextAuth();
++          }
++
+           // For key-based authentication, check if we should retry the current
+           // key with a different algorithm first
+           if (curAuth.keyAlgos) {

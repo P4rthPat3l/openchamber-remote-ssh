@@ -1,21 +1,25 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import ssh2, { type Connection as ServerConnection } from 'ssh2';
 import type { ListAnswer, ProbeAnswer, ProbeStartRequest, State } from '../../src/contract.ts';
-import { startService, startSshd, stopServices, type Service, type Sshd } from './harness.ts';
+import { startFakeAgent, startSecondStepServer, startService, startSshd, stopServices, temporaryFolder, type Service, type Sshd } from './harness.ts';
 
 const PASSWORD = 'correct horse';
 const KEY_PASSPHRASE = 'open sesame';
 let sshd: Sshd;
 let service: Service;
+let agent: Awaited<ReturnType<typeof startFakeAgent>>;
 
 beforeAll(async () => {
   sshd = await startSshd();
-  service = await startService();
+  agent = await startFakeAgent({ keys: [sshd.keyPath] });
+  service = await startService(undefined, { agentSocket: agent.socket });
 }, 120_000);
 
 afterAll(() => {
   stopServices();
+  agent.stop();
   sshd.stop();
   rmSync(service.dataFolder, { recursive: true, force: true });
 });
@@ -194,3 +198,219 @@ test('a changed host key is shown with the old one, and only saving with the pro
     other.stop();
   }
 }, 90_000);
+
+const agentStarted = (fields: Partial<ProbeStartRequest> & Pick<ProbeStartRequest, 'probe'>) =>
+  started({ id: 'not-saved', auth: 'agent', keyPath: '', secret: { kind: 'none' }, ...fields });
+
+test('an agent probe asks for host trust before using the agent, then connects and lists folders', async () => {
+  const identitiesBefore = agent.identityRequests;
+  const signsBefore = agent.signRequests;
+  const first = await agentStarted({ probe: 'agent-probe' });
+  expect(first.status).toBe(200);
+  if (first.body.status !== 'trust') throw new Error(JSON.stringify(first.body));
+  expect({ identities: agent.identityRequests, signs: agent.signRequests }).toEqual({ identities: identitiesBefore, signs: signsBefore });
+  expect(await savedIds()).not.toContain('not-saved');
+  const connected = await agentStarted({ probe: 'agent-probe', acceptFingerprint: first.body.fingerprint });
+  expect(connected.body).toEqual({ status: 'connected' });
+  expect(agent.identityRequests).toBeGreaterThan(identitiesBefore);
+  expect(agent.signRequests).toBeGreaterThan(signsBefore);
+  const listing = await listed('agent-probe', '/srv/files');
+  expect(listing.status).toBe(200);
+  expect(listing.body.entries.map(({ name }) => name)).toContain('sub');
+  expect(kept('not-saved')).toBeNull();
+  expect(await savedIds()).not.toContain('not-saved');
+  await close('agent-probe');
+});
+
+test('an agent probe reconnects on every try, so keys removed from the agent fail it without touching an open connection', async () => {
+  const first = await agentStarted({ probe: 'agent-fresh' });
+  if (first.body.status !== 'trust') throw new Error(JSON.stringify(first.body));
+  expect((await agentStarted({ probe: 'agent-fresh', acceptFingerprint: first.body.fingerprint })).body).toEqual({ status: 'connected' });
+  await service.save({ id: 'agent-live', port: sshd.port, user: 'deploy', auth: 'agent', keyPath: '', secret: { kind: 'forget' } });
+  await service.connect('agent-live');
+  const question = await service.settled('agent-live');
+  if (question.connection.status === 'trust') await service.post('/trust', { id: 'agent-live', fingerprint: question.connection.fingerprint });
+  const live = await service.settled('agent-live', 'connected');
+  const shell = live.shell?.id ?? '';
+  agent.setKeys([]);
+  try {
+    const failed = await agentStarted({ probe: 'agent-fresh' });
+    expect(failed.body).toEqual({
+      status: 'failed',
+      title: 'Could not sign in',
+      message: '127.0.0.1 did not accept any key from the SSH agent for the user deploy. Load the right key in the agent, or choose Private key in Edit server.',
+    });
+    expect((await listed('agent-fresh', '/srv/files')).body.error?.code).toBe('STALE');
+    expect((await service.server('agent-live')).connection.status).toBe('connected');
+    await service.type('agent-live', shell, 'echo live-$((20+22))\r');
+    expect(await service.output('agent-live', shell, /live-42/)).toContain('live-42');
+  } finally {
+    agent.setKeys([sshd.keyPath]);
+  }
+  const restored = await agentStarted({ probe: 'agent-fresh' });
+  expect(restored.body).toEqual({ status: 'connected' });
+  await close('agent-fresh');
+});
+
+test('an unreachable agent after a successful probe closes the old probe and keeps form trust', async () => {
+  const folder = temporaryFolder();
+  const socketPath = join(folder, 'agent.sock');
+  let probeAgent = await startFakeAgent({ keys: [sshd.keyPath], socketPath });
+  const probeService = await startService(temporaryFolder(), { agentSocket: socketPath });
+  try {
+    const first = await probeService.post<ProbeAnswer>('/probe/start', {
+      id: 'not-saved',
+      probe: 'agent-gone',
+      host: '127.0.0.1',
+      port: sshd.port,
+      user: 'deploy',
+      auth: 'agent',
+      keyPath: '',
+      secret: { kind: 'none' },
+      acceptFingerprint: null,
+    });
+    if (first.body.status !== 'trust') throw new Error(JSON.stringify(first.body));
+    const fingerprint = first.body.fingerprint;
+    expect((await probeService.post<ProbeAnswer>('/probe/start', { id: 'not-saved', probe: 'agent-gone', host: '127.0.0.1', port: sshd.port, user: 'deploy', auth: 'agent', keyPath: '', secret: { kind: 'none' }, acceptFingerprint: fingerprint })).body).toEqual({ status: 'connected' });
+    expect((await probeService.post<ListAnswer>('/probe/list', { probe: 'agent-gone', path: '/srv/files' })).status).toBe(200);
+    probeAgent.stop();
+    const failed = await probeService.post<ProbeAnswer>('/probe/start', { id: 'not-saved', probe: 'agent-gone', host: '127.0.0.1', port: sshd.port, user: 'deploy', auth: 'agent', keyPath: '', secret: { kind: 'none' }, acceptFingerprint: null });
+    expect(failed.body).toEqual({
+      status: 'failed',
+      title: 'Could not use the SSH agent',
+      message: 'The SSH agent is not running, or it cannot be reached. Start it and load your key, or choose Private key in Edit server.',
+    });
+    expect((await probeService.post<ListAnswer>('/probe/list', { probe: 'agent-gone', path: '/srv/files' })).body.error?.code).toBe('STALE');
+    probeAgent = await startFakeAgent({ keys: [sshd.keyPath], socketPath });
+    expect((await probeService.post<ProbeAnswer>('/probe/start', { id: 'not-saved', probe: 'agent-gone', host: '127.0.0.1', port: sshd.port, user: 'deploy', auth: 'agent', keyPath: '', secret: { kind: 'none' }, acceptFingerprint: null })).body).toEqual({ status: 'connected' });
+    await probeService.post('/probe/close', { probe: 'agent-gone' });
+  } finally {
+    probeAgent.stop();
+    probeService.stop();
+    rmSync(probeService.dataFolder, { recursive: true, force: true });
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test('a probe against a held agent signature times out and closes its agent socket', async () => {
+  const holdAgent = await startFakeAgent({ keys: [sshd.keyPath], sign: 'hold' });
+  const holdService = await startService(temporaryFolder(), { agentSocket: holdAgent.socket });
+  try {
+    const first = await holdService.post<ProbeAnswer>('/probe/start', {
+      id: 'not-saved',
+      probe: 'agent-hold',
+      host: '127.0.0.1',
+      port: sshd.port,
+      user: 'deploy',
+      auth: 'agent',
+      keyPath: '',
+      secret: { kind: 'none' },
+      acceptFingerprint: null,
+    });
+    if (first.body.status !== 'trust') throw new Error(JSON.stringify(first.body));
+    const failed = await holdService.post<ProbeAnswer>('/probe/start', {
+      id: 'not-saved',
+      probe: 'agent-hold',
+      host: '127.0.0.1',
+      port: sshd.port,
+      user: 'deploy',
+      auth: 'agent',
+      keyPath: '',
+      secret: { kind: 'none' },
+      acceptFingerprint: first.body.fingerprint,
+    });
+    expect(failed.body).toMatchObject({ status: 'failed', title: 'Could not reach the server', message: expect.stringContaining('did not answer on port') });
+    expect(holdAgent.signRequests).toBeGreaterThan(0);
+    for (const start = Date.now(); holdAgent.openSockets !== 0; await Bun.sleep(10)) {
+      if (Date.now() - start > 2000) throw new Error(`the agent socket stayed open: ${holdAgent.openSockets}`);
+    }
+    holdAgent.release();
+    expect((await holdService.post<ListAnswer>('/probe/list', { probe: 'agent-hold', path: '/srv/files' })).body.error?.code).toBe('STALE');
+  } finally {
+    holdAgent.stop();
+    holdService.stop();
+    rmSync(holdService.dataFolder, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test('a probe closes its agent socket when the server closes during a held signature', async () => {
+  const holdAgent = await startFakeAgent({ keys: [sshd.keyPath], sign: 'hold' });
+  const current: { client: ServerConnection | null } = { client: null };
+  const server = new ssh2.Server({ hostKeys: [ssh2.utils.generateKeyPairSync('ed25519').private] }, (client) => {
+    current.client = client;
+    client
+      .on('authentication', (context) => {
+        if (context.method === 'none') return context.reject(['publickey']);
+        if (context.method === 'publickey') {
+          if (!context.signature) {
+            context.accept();
+            return;
+          }
+          context.accept();
+          return;
+        }
+        context.reject(['publickey']);
+      })
+      .on('error', () => {});
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('the server has no port');
+  const port = address.port;
+  const holdService = await startService(temporaryFolder(), { agentSocket: holdAgent.socket });
+  try {
+    const request = (acceptFingerprint: string | null) => ({
+      id: 'not-saved',
+      probe: 'agent-server-close',
+      host: '127.0.0.1',
+      port,
+      user: 'deploy',
+      auth: 'agent' as const,
+      keyPath: '',
+      secret: { kind: 'none' as const },
+      acceptFingerprint,
+    });
+    const first = await holdService.post<ProbeAnswer>('/probe/start', request(null));
+    if (first.body.status !== 'trust') throw new Error(JSON.stringify(first.body));
+    const signsBefore = holdAgent.signRequests;
+    const pending = holdService.post<ProbeAnswer>('/probe/start', request(first.body.fingerprint));
+    for (const start = Date.now(); holdAgent.signRequests === signsBefore || current.client === null; await Bun.sleep(10)) {
+      if (Date.now() - start > 5000) throw new Error('the agent sign request did not start');
+    }
+    current.client.end();
+    const failed = await pending;
+    expect(failed.body.status).toBe('failed');
+    for (const start = Date.now(); holdAgent.openSockets !== 0; await Bun.sleep(10)) {
+      if (Date.now() - start > 2000) throw new Error(`the agent socket stayed open: ${holdAgent.openSockets}`);
+    }
+    holdAgent.release();
+    expect((await holdService.post<ListAnswer>('/probe/list', { probe: 'agent-server-close', path: '/srv/files' })).body.error?.code).toBe('STALE');
+  } finally {
+    holdAgent.stop();
+    holdService.stop();
+    server.close();
+    rmSync(holdService.dataFolder, { recursive: true, force: true });
+  }
+});
+
+test('a probe with a signed agent key followed by a second step reports the second-code message once', async () => {
+  const server = await startSecondStepServer();
+  try {
+    agent.setKeys([sshd.keyPath]);
+    const signsBefore = agent.signRequests;
+    const first = await agentStarted({ probe: 'agent-second', port: server.port });
+    if (first.body.status !== 'trust') throw new Error(JSON.stringify(first.body));
+    const failed = await agentStarted({ probe: 'agent-second', port: server.port, acceptFingerprint: first.body.fingerprint });
+    expect(failed.body).toEqual({
+      status: 'failed',
+      title: 'This sign-in is not supported yet',
+      message: '127.0.0.1 asks for something besides the agent key, such as a second code.',
+    });
+    expect(agent.signRequests - signsBefore).toBe(1);
+    expect(server.state).toEqual({ queries: 1, signed: 1, prompts: 0 });
+    await close('agent-second');
+  } finally {
+    agent.setKeys([sshd.keyPath]);
+    server.stop();
+  }
+});

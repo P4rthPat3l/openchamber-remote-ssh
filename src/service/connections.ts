@@ -8,14 +8,23 @@ import { clearSecret, readSecret, storeSecret } from './secrets.ts';
 import { expandHome, needsPassphrase } from './ssh-config.ts';
 import { changeServers, findServer, isSameTarget, readServers } from './store.ts';
 import { endOf, openShell, type Shell } from './terminal.ts';
+import { agentSocketPath, canReachAgent, CancellableAgent } from './agent.ts';
 
 export const NOT_SAVED = 'The password or passphrase was not saved, because the system keyring did not take it. You will be asked for it when you connect.';
 export const NOT_DELETED = 'The password or passphrase could not be deleted from the system keyring. Delete it in your system\'s password app.';
+
+export const AGENT_UNAVAILABLE_MESSAGE = 'The SSH agent is not running, or it cannot be reached. Start it and load your key, or choose Private key in Edit server.';
+export const agentRefusedMessage = (host: string, user: string) => `${host} did not accept any key from the SSH agent for the user ${user}. Load the right key in the agent, or choose Private key in Edit server.`;
+const agentSignMessage = (host: string) => `The SSH agent did not sign with the key for ${host}. Try again, or choose Private key in Edit server.`;
+const AUTH_NOUN = { key: 'the key', password: 'the password', agent: 'the agent key' } as const;
+export const secondStepMessage = (host: string, auth: StoredServer['auth']) => `${host} asks for something besides ${AUTH_NOUN[auth]}, such as a second code.`;
 
 export type Entry = {
   connection: Connection;
   /** The client that is connecting or connected. Work of any other client is ignored. */
   client: Client | null;
+  /** The local agent requests of that attempt, if it uses SSH agent. */
+  agent: CancellableAgent | null;
   /** Aborts when that client is given up, also before it has closed. */
   closing: AbortController;
   shell: Shell | null;
@@ -30,16 +39,20 @@ export type Entry = {
 const entries = new Map<string, Entry>();
 
 export function entryOf(id: string): Entry {
-  const entry = entries.get(id) ?? { connection: { status: 'idle' }, client: null, closing: new AbortController(), shell: null, sftp: null, keyType: null, typed: null };
+  const entry = entries.get(id) ?? { connection: { status: 'idle' }, client: null, agent: null, closing: new AbortController(), shell: null, sftp: null, keyType: null, typed: null };
   entries.set(id, entry);
   return entry;
 }
 
 function settle(entry: Entry, connection: Connection) {
-  entry.client?.end();
-  entry.closing.abort();
+  // Retire the attempt before callbacks from the old client or agent can run.
+  const { client, agent } = entry;
   entry.client = null;
+  entry.agent = null;
   entry.sftp = null;
+  entry.closing.abort();
+  client?.end();
+  agent?.close();
   if (connection.status !== 'trust') entry.typed = null;
   entry.connection = connection;
   announceState();
@@ -51,10 +64,12 @@ export function connect(id: string, typed: TypedSecret | null): void {
   const entry = entryOf(id);
   if (entry.client) return;
   const client = new Client();
+  const usableTyped = server.auth === 'agent' ? null : typed;
   entry.client = client;
+  entry.agent = null;
   entry.closing = new AbortController();
   entry.shell = null;
-  entry.typed = typed;
+  entry.typed = usableTyped;
   entry.connection = { status: 'connecting' };
   announceState();
   const isCurrent = () => entry.client === client;
@@ -64,9 +79,10 @@ export function connect(id: string, typed: TypedSecret | null): void {
   const fail = (title: string, message: string) => stop({ status: 'failed', title, message });
   const onRefused: OnRefused = (reason) => {
     if (reason === 'not allowed') fail('Could not sign in', `${server.host} does not allow signing in with a password. Choose Private key in Edit server.`);
-    else if (reason === 'more asked') fail('This sign-in is not supported yet', `${server.host} asks for something besides the ${server.auth}, such as a second code.`);
+    else if (reason === 'more asked') fail('This sign-in is not supported yet', secondStepMessage(server.host, server.auth));
     else if (server.auth === 'password') stop({ status: 'secret', isWrong: true });
-    else fail('Could not sign in', `${server.host} refused the key ${server.keyPath} for the user ${server.user}.`);
+    else if (server.auth === 'key') fail('Could not sign in', `${server.host} refused the key ${server.keyPath} for the user ${server.user}.`);
+    else fail('Could not sign in', agentRefusedMessage(server.host, server.user));
   };
   const drop = (error?: Error) => {
     if (entry.connection.status === 'connected') stop({ status: 'ended', reason: 'lost', at: Date.now() });
@@ -94,13 +110,22 @@ export function connect(id: string, typed: TypedSecret | null): void {
       fail('Could not open a terminal', `${server.host} did not start a terminal for the user ${server.user}. ${messageOf(error)}`);
       return;
     }
-    if (typed) await keepTyped(server, typed).catch(() => warn(NOT_SAVED));
+    if (usableTyped) await keepTyped(server, usableTyped).catch(() => warn(NOT_SAVED));
   });
 
   void (async () => {
-    const getSecret = async () => typed?.value ?? (server.hasSecret ? await readSecret(id) : null);
+    const getSecret = async () => usableTyped?.value ?? (server.hasSecret ? await readSecret(id) : null);
     let authHandler: AuthHandlerMiddleware;
-    if (server.auth === 'password') {
+    if (server.auth === 'agent') {
+      const socketPath = agentSocketPath();
+      if (!socketPath) return fail('Could not use the SSH agent', AGENT_UNAVAILABLE_MESSAGE);
+      const isReachable = await canReachAgent(socketPath);
+      if (!isCurrent()) return;
+      if (!isReachable) return fail('Could not use the SSH agent', AGENT_UNAVAILABLE_MESSAGE);
+      const agent = new CancellableAgent(socketPath);
+      entry.agent = agent;
+      authHandler = signInWithAgent(server.user, agent, onRefused);
+    } else if (server.auth === 'password') {
       const password = await getSecret();
       if (password === null) return stop({ status: 'secret', isWrong: false });
       authHandler = signInWithPassword(server.user, password, onRefused);
@@ -163,6 +188,15 @@ export function signInWithKey(username: string, key: ParsedKey, onRefused: OnRef
     if (isOffered) return onRefused(isPartial ? 'more asked' : 'wrong');
     isOffered = true;
     next({ type: 'publickey', username, key });
+  };
+}
+
+export function signInWithAgent(username: string, agent: CancellableAgent, onRefused: OnRefused): AuthHandlerMiddleware {
+  let isOffered = false;
+  return (_left, isPartial, next) => {
+    if (isOffered) return onRefused(isPartial ? 'more asked' : 'wrong');
+    isOffered = true;
+    next({ type: 'agent', username, agent });
   };
 }
 
@@ -237,7 +271,9 @@ export function openShellOf(id: string, shellId: string): Shell {
   return shellOf(id, shellId);
 }
 
-export function explain(error: Error & { level?: string; code?: string }, { host, port }: Pick<StoredServer, 'host' | 'port'>): [title: string, message: string] {
+export function explain(error: Error & { level?: string; code?: string }, { host, port, user, auth }: Pick<StoredServer, 'host' | 'port' | 'user' | 'auth'>): [title: string, message: string] {
+  if (error.level === 'agent') return ['Could not use the SSH agent', agentSignMessage(host)];
+  if (auth === 'agent' && /^Too many authentication failures$/i.test(error.message)) return ['Could not sign in', agentRefusedMessage(host, user)];
   if (error.code === 'ENOTFOUND' || error.code === 'EAI_AGAIN') {
     return ['Could not find the server', `No server is known as ${host}. Check the spelling and your network.`];
   }

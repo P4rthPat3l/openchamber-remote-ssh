@@ -1,9 +1,9 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, connect as openSocket, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import ssh2, { type Connection as ServerConnection, type SFTPWrapper } from 'ssh2';
+import ssh2, { type Connection as ServerConnection, type ParsedKey, type SFTPWrapper } from 'ssh2';
 import type { ChangeAnswer, ChangedEvent, ErrorAnswer, ReadAnswer, SaveRequest, Server, State, TypedSecret } from '../../src/contract.ts';
 
 const TOKEN = 'test-token';
@@ -18,7 +18,7 @@ function run(command: string, ...args: string[]): string {
 export const temporaryFolder = () => mkdtempSync(join(tmpdir(), 'remote-ssh-'));
 
 /** Starts an OpenSSH server that lets the user `deploy` in with a fresh key. */
-export async function startSshd() {
+export async function startSshd(options: { sshdArgs?: string[] } = {}) {
   run('docker', 'build', '-q', '-t', IMAGE, join(import.meta.dirname, '../sshd'));
   const folder = temporaryFolder();
   const keyPath = join(folder, 'id_ed25519');
@@ -30,7 +30,7 @@ export async function startSshd() {
   chmodSync(folder, 0o755);
   const port = await freePort();
   // On the host's own loopback, because a new Docker network makes Chromium drop the requests it has running.
-  const sshd = ['/usr/sbin/sshd', '-D', '-e', '-p', String(port), '-o', 'ListenAddress=127.0.0.1'];
+  const sshd = ['/usr/sbin/sshd', '-D', '-e', '-p', String(port), '-o', 'ListenAddress=127.0.0.1', ...(options.sshdArgs ?? [])];
   // A small disk that can be filled.
   const full = ['--tmpfs', '/srv/full:size=1m,mode=1777'];
   const container = run('docker', 'run', '-d', '--rm', '--network', 'host', ...full, '-v', `${folder}/authorized_keys:/keys/authorized_keys:ro`, IMAGE, ...sshd);
@@ -59,6 +59,165 @@ export async function startSshd() {
 }
 
 export type Sshd = Awaited<ReturnType<typeof startSshd>>;
+
+function parsePrivateKey(path: string): ParsedKey {
+  const parsed = ssh2.utils.parseKey(readFileSync(path, 'utf8'));
+  if (parsed instanceof Error || !parsed.isPrivateKey()) throw new Error(`cannot parse private key ${path}`);
+  return parsed;
+}
+
+/** Starts a real ssh-agent with the given private key files loaded. */
+export async function startAgent(keys: string[] = []) {
+  const folder = temporaryFolder();
+  const socket = join(folder, 'agent.sock');
+  const child = spawn('ssh-agent', ['-D', '-a', socket], { stdio: 'ignore' });
+  for (let attempt = 0; !existsSync(socket); attempt += 1) {
+    if (attempt > 200) throw new Error('ssh-agent did not start');
+    await Bun.sleep(20);
+  }
+  const add = (paths: string[]) => {
+    const result = spawnSync('ssh-add', paths, { encoding: 'utf8', env: { ...process.env, SSH_AUTH_SOCK: socket } });
+    if (result.status !== 0) throw new Error(`ssh-add failed: ${result.stderr}`);
+  };
+  const reset = (paths: string[]) => {
+    const removed = spawnSync('ssh-add', ['-D'], { encoding: 'utf8', env: { ...process.env, SSH_AUTH_SOCK: socket } });
+    if (removed.status !== 0) throw new Error(`ssh-add -D failed: ${removed.stderr}`);
+    add(paths);
+  };
+  add(keys);
+  return {
+    socket,
+    add,
+    reset,
+    stop: () => {
+      child.kill();
+      rmSync(folder, { recursive: true, force: true });
+    },
+  };
+}
+
+type FakeSign = 'ok' | 'refuse' | 'hold';
+type FakeIdentities = 'ok' | 'hold';
+
+/** An ssh-agent protocol server whose keys, requests and signing behaviour the test controls. */
+export async function startFakeAgent({
+  keys = [],
+  sign = 'ok',
+  identities = 'ok',
+  socketPath: explicitSocket,
+}: { keys?: string[]; sign?: FakeSign; identities?: FakeIdentities; socketPath?: string } = {}) {
+  const folder = explicitSocket ? null : temporaryFolder();
+  const socketPath = explicitSocket ?? join(folder ?? '', 'agent.sock');
+  let currentKeys = keys.map(parsePrivateKey);
+  let signMode: FakeSign = sign;
+  let identitiesMode: FakeIdentities = identities;
+  const counts = { identityRequests: 0, signRequests: 0, openSockets: 0 };
+  const held: (() => void)[] = [];
+  const sockets = new Set<Socket>();
+  const server = createServer((socket) => {
+    counts.openSockets += 1;
+    sockets.add(socket);
+    let isClosed = false;
+    const closed = () => {
+      if (isClosed) return;
+      isClosed = true;
+      counts.openSockets -= 1;
+      sockets.delete(socket);
+    };
+    socket.on('close', closed);
+    socket.on('error', closed);
+    const protocol = new ssh2.AgentProtocol(false);
+    protocol.on('error', () => {});
+    protocol.pipe(socket).pipe(protocol);
+    protocol.on('identities', (request) => {
+      counts.identityRequests += 1;
+      const reply = () => {
+        if (isClosed || protocol.destroyed) return;
+        protocol.getIdentitiesReply(request, currentKeys);
+      };
+      if (identitiesMode === 'hold') held.push(reply);
+      else reply();
+    });
+    protocol.on('sign', (request, pubKey, data, options) => {
+      counts.signRequests += 1;
+      const reply = () => {
+        if (isClosed || protocol.destroyed) return;
+        if (signMode === 'refuse') return protocol.failureReply(request);
+        const key = currentKeys.find((candidate) => candidate.getPublicSSH().equals(pubKey.getPublicSSH()));
+        if (!key) return protocol.failureReply(request);
+        const signature = key.sign(data, options.hash);
+        if (signature instanceof Error) protocol.failureReply(request);
+        else protocol.signReply(request, signature);
+      };
+      if (signMode === 'hold') held.push(reply);
+      else reply();
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(socketPath, resolve);
+  });
+  return {
+    socket: socketPath,
+    setKeys: (paths: string[]) => {
+      currentKeys = paths.map(parsePrivateKey);
+    },
+    setSign: (mode: FakeSign) => {
+      signMode = mode;
+    },
+    setIdentities: (mode: FakeIdentities) => {
+      identitiesMode = mode;
+    },
+    release: () => held.splice(0).forEach((reply) => reply()),
+    get identityRequests() {
+      return counts.identityRequests;
+    },
+    get signRequests() {
+      return counts.signRequests;
+    },
+    get openSockets() {
+      return counts.openSockets;
+    },
+    stop: () => {
+      sockets.forEach((socket) => socket.destroy());
+      server.close();
+      rmSync(socketPath, { force: true });
+      if (folder) rmSync(folder, { recursive: true, force: true });
+    },
+  };
+}
+
+/** A fake SSH server that accepts the signed public-key request, then asks for a second step. */
+export async function startSecondStepServer() {
+  const state = { queries: 0, signed: 0, prompts: 0 };
+  const server = new ssh2.Server({ hostKeys: [ssh2.utils.generateKeyPairSync('ed25519').private] }, (client) => {
+    client
+      .on('authentication', (context) => {
+        if (context.method === 'none') return context.reject(['publickey']);
+        if (context.method === 'publickey') {
+          if (!context.signature) {
+            state.queries += 1;
+            context.accept();
+            return;
+          }
+          state.signed += 1;
+          context.reject(['keyboard-interactive'], true);
+          return;
+        }
+        if (context.method === 'keyboard-interactive') {
+          state.prompts += 1;
+          context.prompt([{ prompt: 'Code: ', echo: false }], () => context.accept());
+          return;
+        }
+        context.reject(['publickey']);
+      })
+      .on('error', () => {});
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('the server has no port');
+  return { port: address.port, state, stop: () => server.close() };
+}
 
 async function freePort(): Promise<number> {
   return new Promise((resolve) => {
@@ -160,10 +319,12 @@ type Surroundings = {
   smallDisk?: string;
   /** A module Node loads before the service. */
   preload?: string;
+  /** The test agent socket the service sees as SSH_AUTH_SOCK. Empty by default. */
+  agentSocket?: string;
 };
 
 /** Starts the built service under Node, as OpenChamber does, and takes the events it announces. Its home and keyring are folders in the data folder. */
-export async function startService(dataFolder = temporaryFolder(), { smallDisk, preload }: Surroundings = {}) {
+export async function startService(dataFolder = temporaryFolder(), { smallDisk, preload, agentSocket = '' }: Surroundings = {}) {
   const home = join(dataFolder, 'home');
   const keyring = join(dataFolder, 'keyring');
   for (const folder of [join(home, '.ssh'), keyring]) mkdirSync(folder, { recursive: true });
@@ -191,6 +352,7 @@ export async function startService(dataFolder = temporaryFolder(), { smallDisk, 
       HOME: home,
       // Or `xdg-user-dir` would read the real one, and name the real Downloads.
       XDG_CONFIG_HOME: join(home, '.config'),
+      SSH_AUTH_SOCK: agentSocket,
       FAKE_KEYRING: keyring,
       OPENCHAMBER_SERVICE_PORT: String(port),
       OPENCHAMBER_SERVICE_TOKEN: TOKEN,
