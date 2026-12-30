@@ -1,8 +1,8 @@
 import { RiArrowLeftLine, RiFolderOpenLine } from '@remixicon/react';
 import { useEffect, useRef, useState } from 'react';
-import type { ChangeAnswer, KeyAnswer, ProbeAnswer, ProbeSecret, SaveRequest, Server, SuggestionsAnswer, TypedSecret } from '../contract.ts';
+import { jumpIdentityOf, type ChangeAnswer, type JumpInfo, type KeyAnswer, type ProbeAnswer, type ProbeSecret, type ProbeStartRequest, type SaveRequest, type Server, type SuggestionsAnswer, type TypedSecret } from '../contract.ts';
 import { Dialog } from './Dialog.tsx';
-import { Field, SecretField, Switch } from './Field.tsx';
+import { Field, SecretField, SelectField, Switch } from './Field.tsx';
 import { FolderPicker } from './FolderPicker.tsx';
 import { Button, Fingerprint, IconButton } from './kit.tsx';
 import { messageOf, post, randomId, ServiceFailure, type Host } from './service.ts';
@@ -12,13 +12,18 @@ type ProbeAction = 'test' | 'browse';
 type TestState =
   | { status: 'testing' }
   | { status: 'trust'; action: ProbeAction; fingerprint: string; trusted: { fingerprint: string; at: number } | null }
+  | { status: 'jump-secret'; action: ProbeAction; kind: 'password' | 'passphrase'; isWrong: boolean; identity: string }
   | { status: 'connected' }
   | { status: 'failed'; title: string; message: string };
+
+type TypedJumpSecret = { value: string; identity: string };
 
 export function ServerForm(props: {
   host: Host;
   /** The server to edit. Without one the form adds a server. */
   server?: Server;
+  /** The visible saved servers offered as jump hosts. */
+  jumpOptions: JumpInfo[];
   /** Null where only All projects can be chosen. */
   directory: string | null;
   isForProject: boolean;
@@ -45,6 +50,9 @@ export function ServerForm(props: {
     secret: '',
   });
   const [auth, setAuth] = useState(server?.auth ?? 'key');
+  const [jumpId, setJumpId] = useState(server?.jumpId ?? '');
+  const [jumpSecret, setJumpSecret] = useState<TypedJumpSecret | null>(null);
+  const [jumpSecretInput, setJumpSecretInput] = useState('');
   const [scope, setScope] = useState<'project' | 'all'>(props.isForProject && props.directory !== null ? 'project' : 'all');
   const [isSecretSaved, setIsSecretSaved] = useState(server?.hasSecret ?? true);
   const [mistakes, setMistakes] = useState<Record<string, string>>({});
@@ -54,6 +62,9 @@ export function ServerForm(props: {
   const [isPicking, setIsPicking] = useState(false);
   const [{ hosts, keys }, setSuggestions] = useState<SuggestionsAnswer>({ hosts: [], keys: [] });
   const isEncrypted = useIsEncrypted(host, auth === 'key' ? values.keyPath : '', keys);
+  const selectedJump = jumpId ? (props.jumpOptions.find((jump) => jump.id === jumpId) ?? (server?.jump?.id === jumpId ? server.jump : undefined)) : undefined;
+  const selectedJumpIdentity = selectedJump ? jumpIdentityOf(selectedJump) : '';
+  const previousJump = useRef({ id: jumpId, identity: selectedJumpIdentity });
 
   useEffect(() => {
     // The form works without suggestions, so a failure needs no message.
@@ -71,10 +82,10 @@ export function ServerForm(props: {
     [host, probe],
   );
 
-  const closeProbe = async () => {
+  const closeProbe = async (keepTrust = false) => {
     if (hasProbe.current) {
       hasProbe.current = false;
-      closing.current = post(host, '/probe/close', { probe }).then(
+      closing.current = post(host, '/probe/close', { probe, keepTrust }).then(
         () => {},
         () => {},
       );
@@ -85,6 +96,24 @@ export function ServerForm(props: {
     attempt.current += 1;
     setTest(undefined);
   };
+  const changeJump = (next: string) => {
+    setJumpId(next);
+    setJumpSecret(null);
+    setJumpSecretInput('');
+    setMistakes((previous) => Object.fromEntries(Object.entries(previous).filter(([key]) => key !== 'jumpId')));
+    resetTest();
+    void closeProbe(true);
+  };
+  useEffect(() => {
+    const previous = previousJump.current;
+    if (previous.id === jumpId && jumpId && previous.identity !== selectedJumpIdentity) {
+      setJumpSecret(null);
+      setJumpSecretInput('');
+      resetTest();
+      void closeProbe(true);
+    }
+    previousJump.current = { id: jumpId, identity: selectedJumpIdentity };
+  }, [jumpId, selectedJumpIdentity]);
   const change = (changed: Partial<Values>) => {
     setValues((previous) => ({ ...previous, ...changed }));
     setMistakes((previous) => Object.fromEntries(Object.entries(previous).filter(([key]) => !(key in changed))));
@@ -106,11 +135,11 @@ export function ServerForm(props: {
   const isKept = hasKept && !values.secret;
   const isStored = hasSecretField && isSecretSaved && props.canSaveSecrets;
   const isTesting = test?.status === 'testing';
-  const isBusy = isSaving || isTesting || test?.status === 'trust';
+  const isBusy = isSaving || isTesting || test?.status === 'trust' || test?.status === 'jump-secret';
 
   const probeSecret = (): ProbeSecret => (values.secret ? { kind: 'typed', value: values.secret } : hasKept ? { kind: 'saved' } : { kind: 'none' });
 
-  const runProbe = async (action: ProbeAction, acceptFingerprint: string | null = null) => {
+  const runProbe = async (action: ProbeAction, acceptFingerprint: string | null = null, jumpSecretOverride: TypedJumpSecret | null = null) => {
     const request = ++attempt.current;
     setMistakes({});
     setTest({ status: 'testing' });
@@ -119,6 +148,9 @@ export function ServerForm(props: {
     if (request !== attempt.current) return;
     const hadProbe = hasProbe.current;
     hasProbe.current = true;
+    const storedJumpSecret = jumpSecret && jumpSecret.identity === selectedJumpIdentity ? jumpSecret : null;
+    const sentJumpSecret = jumpSecretOverride ?? storedJumpSecret;
+    const jumpSecretRequest: ProbeStartRequest['jumpSecret'] = sentJumpSecret ? { kind: 'typed', ...sentJumpSecret } : { kind: 'none' };
     try {
       const answer = await post<ProbeAnswer>(host, '/probe/start', {
         id,
@@ -130,10 +162,18 @@ export function ServerForm(props: {
         keyPath: auth === 'key' ? values.keyPath : '',
         secret: probeSecret(),
         acceptFingerprint,
+        jumpId: jumpId || null,
+        jumpSecret: jumpSecretRequest,
       });
       if (request !== attempt.current) return;
       if (answer.status === 'trust') {
         setTest({ status: 'trust', action, fingerprint: answer.fingerprint, trusted: answer.trusted });
+        return;
+      }
+      if (answer.status === 'jump-secret') {
+        if (answer.isWrong) setJumpSecret(null);
+        setJumpSecretInput('');
+        setTest({ status: 'jump-secret', action, kind: answer.kind, isWrong: answer.isWrong, identity: answer.identity });
         return;
       }
       if (answer.status === 'failed') {
@@ -163,6 +203,19 @@ export function ServerForm(props: {
     resetTest();
     void closeProbe();
   };
+  const cancelJumpSecret = () => {
+    setJumpSecret(null);
+    setJumpSecretInput('');
+    resetTest();
+    void closeProbe();
+  };
+  const submitJumpSecret = () => {
+    if (!jumpSecretInput || test?.status !== 'jump-secret') return;
+    const typedJumpSecret = { value: jumpSecretInput, identity: test.identity };
+    setJumpSecret(typedJumpSecret);
+    setJumpSecretInput('');
+    void runProbe(test.action, null, typedJumpSecret);
+  };
   const leave = () => {
     void closeProbe();
     props.onClose();
@@ -180,6 +233,7 @@ export function ServerForm(props: {
       auth,
       keyPath: auth === 'key' ? values.keyPath : '',
       folder: values.folder,
+      jumpId: jumpId || null,
       directory: scope === 'project' ? props.directory : null,
       probe: hasProbe.current ? probe : null,
       secret: !isStored ? { kind: 'forget' } : isKept ? { kind: 'keep' } : { kind: 'set', value: values.secret },
@@ -207,6 +261,23 @@ export function ServerForm(props: {
   });
   const typed = values.host.trim().toLowerCase();
   const isListed = (path: string) => keys.some((key) => key.path === path);
+  const jumpChoices = props.jumpOptions.filter((jump) => jump.id !== id);
+  if (server?.jump && !jumpChoices.some((jump) => jump.id === server.jump?.id)) jumpChoices.push(server.jump);
+  const jumpSelectOptions = [
+    { value: '', label: 'None' },
+    ...jumpChoices.map((jump) => {
+      const suffix = jump.jumpId !== null ? ' (uses a jump host)' : jump.trust === null ? ' (not trusted yet)' : '';
+      return {
+        value: jump.id,
+        label: `${jump.name || jump.host} (${jump.user}@${jump.host})${suffix}`,
+        isDisabled: jump.id !== jumpId && (jump.jumpId !== null || jump.trust === null),
+      };
+    }),
+  ];
+  if (jumpId && !jumpSelectOptions.some((option) => option.value === jumpId)) {
+    jumpSelectOptions.push({ value: jumpId, label: 'Missing saved server', isDisabled: true });
+  }
+  const jumpName = selectedJump?.name || selectedJump?.host || 'jump host';
   return (
     <div className="form-view" data-testid="server-form">
       <header className="header">
@@ -224,7 +295,7 @@ export function ServerForm(props: {
               .map((known) => ({
                 id: known.name,
                 title: known.name,
-                detail: known.isSupported ? `${known.user}@${known.host}` : 'Needs a jump host or proxy, not supported yet',
+                detail: known.isSupported ? `${known.user}@${known.host}` : 'ProxyJump or ProxyCommand is not imported; add the jump host as a saved server',
                 isDisabled: !known.isSupported,
               }))}
             onPick={(name) => {
@@ -272,6 +343,15 @@ export function ServerForm(props: {
             }}
           />
         ) : null}
+        <SelectField
+          testId="server-form-jump"
+          label="Jump host"
+          value={jumpId}
+          options={jumpSelectOptions}
+          help="Connect through another saved server."
+          mistake={mistakes.jumpId}
+          onChange={changeJump}
+        />
         <Field {...field('name', 'Name', 'Same as host')} />
         <Field
           {...field('folder', 'Folder on the server', 'Home folder')}
@@ -340,6 +420,35 @@ export function ServerForm(props: {
         >
           <Fingerprint label="Trusted" value={test.trusted.fingerprint} />
           <Fingerprint label="Now" value={test.fingerprint} />
+        </Dialog>
+      ) : null}
+      {test?.status === 'jump-secret' ? (
+        <Dialog
+          testId="server-form-jump-secret"
+          title={test.kind === 'passphrase' ? `Passphrase for jump host ${jumpName}` : `Password for jump host ${jumpName}`}
+          body={`Jump host for ${values.name.trim() || values.host.trim() || 'this server'}. Signing in as ${selectedJump?.user ?? ''} on ${selectedJump?.host ?? ''}.`}
+          confirmLabel="Connect"
+          confirmDisabled={!jumpSecretInput}
+          onCancel={cancelJumpSecret}
+          onConfirm={submitJumpSecret}
+        >
+          <Field
+            testId="server-form-jump-secret"
+            label={test.kind === 'passphrase' ? 'Passphrase' : 'Password'}
+            value={jumpSecretInput}
+            onChange={setJumpSecretInput}
+            placeholder={test.kind === 'passphrase' ? (selectedJump?.keyPath ?? '') : ''}
+            mistake={
+              test.isWrong
+                ? test.kind === 'passphrase'
+                  ? "This passphrase does not open the jump host's key. Try again."
+                  : 'The jump host did not accept this password. Try again.'
+                : undefined
+            }
+            isSecret
+            hasFocus
+            onEnter={submitJumpSecret}
+          />
         </Dialog>
       ) : null}
       {isPicking ? (

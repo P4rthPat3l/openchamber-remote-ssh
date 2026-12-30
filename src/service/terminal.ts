@@ -33,11 +33,29 @@ function startCommand(folder: string): string | null {
   return `cd '${target.replace(/['\\]/g, "'\\$&'")}' 2>/dev/null; exec "$SHELL" -l`;
 }
 
-export async function openShell(client: Client, folder: string, onOutput: (shell: Shell) => void): Promise<Shell> {
+export async function openShell(client: Client, folder: string, onOutput: (shell: Shell) => void, signal?: AbortSignal): Promise<Shell> {
   const pty = { term: 'xterm-256color', cols: 80, rows: 24 };
   const command = startCommand(folder);
   const channel = await new Promise<ClientChannel>((resolve, reject) => {
-    const done = (error: Error | undefined, opened: ClientChannel) => (error ? reject(error) : resolve(opened));
+    if (signal?.aborted) return reject(new Error('The connection was cancelled.'));
+    let isDone = false;
+    const done = (error: Error | undefined, opened: ClientChannel) => {
+      if (isDone) {
+        if (opened) opened.close();
+        return;
+      }
+      isDone = true;
+      signal?.removeEventListener('abort', onAbort);
+      if (error) reject(error);
+      else resolve(opened);
+    };
+    const onAbort = () => {
+      if (isDone) return;
+      isDone = true;
+      signal?.removeEventListener('abort', onAbort);
+      reject(new Error('The connection was cancelled.'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     if (command) client.exec(command, { pty }, done);
     else client.shell(pty, done);
   });

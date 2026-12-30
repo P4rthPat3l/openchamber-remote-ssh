@@ -3,7 +3,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import ssh2, { type Connection as ServerConnection } from 'ssh2';
 import type { ListAnswer, ProbeAnswer, ProbeStartRequest, State } from '../../src/contract.ts';
-import { startFakeAgent, startSecondStepServer, startService, startSshd, stopServices, temporaryFolder, type Service, type Sshd } from './harness.ts';
+import { startFakeAgent, startProxy, startSecondStepServer, startService, startSshd, stopServices, temporaryFolder, type Service, type Sshd } from './harness.ts';
 
 const PASSWORD = 'correct horse';
 const KEY_PASSPHRASE = 'open sesame';
@@ -392,6 +392,224 @@ test('a probe closes its agent socket when the server closes during a held signa
     rmSync(holdService.dataFolder, { recursive: true, force: true });
   }
 });
+
+const jumpProbe = (probe: string, jumpId: string | null, fields: Partial<ProbeStartRequest> = {}): ProbeStartRequest => ({
+  id: 'not-saved',
+  probe,
+  host: '127.0.0.1',
+  port: sshd.port,
+  user: 'deploy',
+  auth: 'key',
+  keyPath: sshd.keyPath,
+  secret: { kind: 'none' },
+  acceptFingerprint: null,
+  jumpId,
+  jumpSecret: { kind: 'none' },
+  ...fields,
+});
+
+const trustJumpKey = async (id: string, port: number, keyPath: string) => {
+  await service.save({ id, name: id, port, user: 'deploy', keyPath, secret: { kind: 'forget' } });
+  await service.connect(id);
+  let current = await service.settled(id);
+  if (current.connection.status === 'trust') await service.post('/trust', { id, fingerprint: current.connection.fingerprint });
+  expect((await service.settled(id, 'connected')).connection.status).toBe('connected');
+  await service.post('/disconnect', { id });
+};
+
+test('a probe through a trusted jump asks target trust, lists folders and opens a fresh jump every time', async () => {
+  const jump = await startSshd();
+  try {
+    await trustJumpKey('probe-jump-a', jump.port, jump.keyPath);
+    const first = await service.post<ProbeAnswer>('/probe/start', jumpProbe('probe-jump-a-1', 'probe-jump-a'));
+    expect(first.body.status).toBe('trust');
+    if (first.body.status !== 'trust') throw new Error(JSON.stringify(first.body));
+    const acceptedBefore = jump.log().match(/Accepted/g)?.length ?? 0;
+    const connected = await service.post<ProbeAnswer>('/probe/start', jumpProbe('probe-jump-a-1', 'probe-jump-a', { acceptFingerprint: first.body.fingerprint }));
+    expect(connected.body).toEqual({ status: 'connected' });
+    const listing = await listed('probe-jump-a-1', '/srv/files');
+    expect(listing.status).toBe(200);
+    expect(listing.body.entries.map(({ name }) => name)).toContain('sub');
+    const acceptedAfterOne = jump.log().match(/Accepted/g)?.length ?? 0;
+    expect(acceptedAfterOne).toBeGreaterThan(acceptedBefore);
+    const again = await service.post<ProbeAnswer>('/probe/start', jumpProbe('probe-jump-a-1', 'probe-jump-a'));
+    expect(again.body).toEqual({ status: 'connected' });
+    expect(jump.log().match(/Accepted/g)?.length ?? 0).toBeGreaterThan(acceptedAfterOne);
+    expect((await service.server('probe-jump-a')).connection.status).toBe('idle');
+
+    await service.save({ id: 'probe-jump-untrusted', name: 'probe-jump-untrusted', port: jump.port, user: 'deploy', keyPath: jump.keyPath, secret: { kind: 'forget' } });
+    const untrusted = await service.post<ProbeAnswer>('/probe/start', jumpProbe('probe-jump-untrusted', 'probe-jump-untrusted'));
+    expect(untrusted.body).toEqual({ status: 'failed', title: 'Jump host is not trusted', message: 'Open probe-jump-untrusted and connect once to trust it before using it as a jump host.' });
+
+    const missing = await service.post<ProbeAnswer>('/probe/start', jumpProbe('probe-jump-missing', 'probe-jump-missing'));
+    expect(missing.body).toMatchObject({ status: 'failed', title: 'Jump host not found' });
+
+    await service.save({ id: 'probe-jump-chain', name: 'probe-jump-chain', port: sshd.port, user: 'deploy', keyPath: sshd.keyPath, jumpId: 'probe-jump-a', secret: { kind: 'forget' } });
+    const chained = await service.post<ProbeAnswer>('/probe/start', jumpProbe('probe-jump-chain', 'probe-jump-chain'));
+    expect(chained.body).toMatchObject({ status: 'failed', title: 'Could not use the jump host' });
+    if (chained.body.status === 'failed') expect(chained.body.message).toContain('probe-jump-chain');
+
+    await close('probe-jump-a-1');
+    await close('probe-jump-untrusted');
+    await close('probe-jump-missing');
+    await close('probe-jump-chain');
+  } finally {
+    jump.stop();
+  }
+}, 30_000);
+
+test('a probe jump password is checked against the current jump identity and never saved', async () => {
+  const jump = await startSshd();
+  try {
+    await service.save({ id: 'probe-jump-pass', name: 'probe-jump-pass', port: jump.port, user: 'admin', auth: 'password', keyPath: '', secret: { kind: 'forget' } });
+    await service.connect('probe-jump-pass');
+    let state = await service.settled('probe-jump-pass');
+    if (state.connection.status !== 'secret') throw new Error(JSON.stringify(state.connection));
+    await service.post('/connect', { id: 'probe-jump-pass', secret: { value: PASSWORD, isSaved: false }, challenge: state.connection.challenge });
+    state = await service.settled('probe-jump-pass');
+    if (state.connection.status === 'trust') await service.post('/trust', { id: 'probe-jump-pass', fingerprint: state.connection.fingerprint });
+    expect((await service.settled('probe-jump-pass', 'connected')).connection.status).toBe('connected');
+    await service.post('/disconnect', { id: 'probe-jump-pass' });
+
+    const targetAuthBefore = sshd.log().match(/Accepted|Failed|Postponed/g)?.length ?? 0;
+    const asked = await service.post<ProbeAnswer>('/probe/start', jumpProbe('probe-jump-pass-1', 'probe-jump-pass'));
+    expect(asked.body).toMatchObject({ status: 'jump-secret', kind: 'password', isWrong: false });
+    if (asked.body.status !== 'jump-secret') throw new Error(JSON.stringify(asked.body));
+    const identity = asked.body.identity;
+    expect(kept('probe-jump-pass')).toBeNull();
+    expect(sshd.log().match(/Accepted|Failed|Postponed/g)?.length ?? 0).toBe(targetAuthBefore);
+
+    const wrong = await service.post<ProbeAnswer>('/probe/start', jumpProbe('probe-jump-pass-1', 'probe-jump-pass', { jumpSecret: { kind: 'typed', value: 'wrong', identity } }));
+    expect(wrong.body).toEqual({ status: 'jump-secret', kind: 'password', isWrong: true, identity });
+    expect(kept('probe-jump-pass')).toBeNull();
+
+    const right = await service.post<ProbeAnswer>('/probe/start', jumpProbe('probe-jump-pass-1', 'probe-jump-pass', { jumpSecret: { kind: 'typed', value: PASSWORD, identity } }));
+    expect(right.body.status).toBe('trust');
+    if (right.body.status !== 'trust') throw new Error(JSON.stringify(right.body));
+    expect(kept('probe-jump-pass')).toBeNull();
+    const connected = await service.post<ProbeAnswer>('/probe/start', jumpProbe('probe-jump-pass-1', 'probe-jump-pass', { acceptFingerprint: right.body.fingerprint, jumpSecret: { kind: 'typed', value: PASSWORD, identity } }));
+    expect(connected.body).toEqual({ status: 'connected' });
+    expect(kept('probe-jump-pass')).toBeNull();
+    await close('probe-jump-pass-1');
+
+    await service.save({ id: 'probe-jump-pass', name: 'probe-jump-pass', port: jump.port, user: 'deploy', auth: 'password', keyPath: '', secret: { kind: 'forget' } });
+    const edited = await service.post<ProbeAnswer>('/probe/start', jumpProbe('probe-jump-pass-2', 'probe-jump-pass', { jumpSecret: { kind: 'typed', value: PASSWORD, identity } }));
+    expect(edited.body).toMatchObject({ status: 'jump-secret', kind: 'password', isWrong: false });
+    if (edited.body.status !== 'jump-secret') throw new Error(JSON.stringify(edited.body));
+    expect(edited.body.identity).not.toBe(identity);
+    await close('probe-jump-pass-2');
+  } finally {
+    jump.stop();
+  }
+}, 30_000);
+
+test('probe jump failures name the jump host and the 8 second timer covers the jump', async () => {
+  const jump = await startSshd();
+  const second = await startSecondStepServer();
+  const proxy = await startProxy(jump.port);
+  try {
+    await service.save({ id: 'probe-jump-second', name: 'probe-jump-second', port: second.port, user: 'deploy', keyPath: jump.keyPath, secret: { kind: 'forget' } });
+    await service.connect('probe-jump-second');
+    let state = await service.settled('probe-jump-second');
+    if (state.connection.status === 'trust') await service.post('/trust', { id: 'probe-jump-second', fingerprint: state.connection.fingerprint });
+    expect((await service.settled('probe-jump-second')).connection.status).toBe('failed');
+    expect((await service.server('probe-jump-second')).trust).not.toBeNull();
+    const secondStep = await service.post<ProbeAnswer>('/probe/start', jumpProbe('probe-jump-second', 'probe-jump-second'));
+    expect(secondStep.body).toMatchObject({ status: 'failed', title: 'This sign-in is not supported yet' });
+    if (secondStep.body.status === 'failed') {
+      expect(secondStep.body.message).toContain('probe-jump-second');
+      expect(secondStep.body.message).toContain('key');
+    }
+    await close('probe-jump-second');
+
+    await trustJumpKey('probe-jump-timeout', proxy.port, jump.keyPath);
+    void proxy.hold('service', 0);
+    const started = Date.now();
+    const timedOut = await service.post<ProbeAnswer>('/probe/start', jumpProbe('probe-jump-timeout', 'probe-jump-timeout'));
+    const elapsed = Date.now() - started;
+    expect(timedOut.body).toMatchObject({ status: 'failed', title: 'Could not reach the jump host' });
+    if (timedOut.body.status === 'failed') {
+      expect(timedOut.body.message).toContain('probe-jump-timeout');
+      expect(timedOut.body.message).toContain('on port');
+    }
+    expect(elapsed).toBeGreaterThanOrEqual(7000);
+    expect(elapsed).toBeLessThan(11_000);
+    await close('probe-jump-timeout');
+  } finally {
+    proxy.stop();
+    second.stop();
+    jump.stop();
+  }
+}, 30_000);
+
+test('a probe jump secret lookup gives up within 3 seconds and accepts a typed secret immediately', async () => {
+  const jump = await startSshd();
+  const hang = join(service.keyring, 'hang');
+  try {
+    await service.save({ id: 'probe-jump-hang', name: 'probe-jump-hang', port: jump.port, user: 'admin', auth: 'password', keyPath: '', secret: { kind: 'set', value: PASSWORD } });
+    await service.connect('probe-jump-hang');
+    let state = await service.settled('probe-jump-hang');
+    if (state.connection.status === 'trust') await service.post('/trust', { id: 'probe-jump-hang', fingerprint: state.connection.fingerprint });
+    expect((await service.settled('probe-jump-hang', 'connected')).connection.status).toBe('connected');
+    await service.post('/disconnect', { id: 'probe-jump-hang' });
+    writeFileSync(hang, '');
+    const started = Date.now();
+    const timed = await service.post<ProbeAnswer>('/probe/start', jumpProbe('probe-jump-hang-1', 'probe-jump-hang'));
+    const elapsed = Date.now() - started;
+    expect(timed.status).toBe(200);
+    expect(timed.body).toMatchObject({ status: 'jump-secret', kind: 'password', isWrong: false });
+    expect(elapsed).toBeLessThan(5000);
+    if (timed.body.status !== 'jump-secret') throw new Error(JSON.stringify(timed.body));
+    rmSync(hang, { force: true });
+    const typedStart = Date.now();
+    const typed = await service.post<ProbeAnswer>('/probe/start', jumpProbe('probe-jump-hang-1', 'probe-jump-hang', { jumpSecret: { kind: 'typed', value: PASSWORD, identity: timed.body.identity } }));
+    expect(typed.body.status).toBe('trust');
+    expect(Date.now() - typedStart).toBeLessThan(2000);
+    expect(kept('probe-jump-hang')).toBe(PASSWORD);
+    await close('probe-jump-hang-1');
+  } finally {
+    rmSync(hang, { force: true });
+    jump.stop();
+  }
+}, 20_000);
+
+test('closing a probe during a held jump secret lookup aborts it and frees the server lock', async () => {
+  const jump = await startSshd();
+  const hang = join(service.keyring, 'hang');
+  try {
+    await service.save({ id: 'probe-jump-cancel', name: 'probe-jump-cancel', port: jump.port, user: 'admin', auth: 'password', keyPath: '', secret: { kind: 'set', value: PASSWORD } });
+    await service.connect('probe-jump-cancel');
+    let state = await service.settled('probe-jump-cancel');
+    if (state.connection.status === 'trust') await service.post('/trust', { id: 'probe-jump-cancel', fingerprint: state.connection.fingerprint });
+    expect((await service.settled('probe-jump-cancel', 'connected')).connection.status).toBe('connected');
+    await service.post('/disconnect', { id: 'probe-jump-cancel' });
+    await service.save({ id: 'probe-cancel-save', name: 'probe-cancel-save', host: '127.0.0.1', port: sshd.port, user: 'deploy', auth: 'key', keyPath: sshd.keyPath, secret: { kind: 'keep' } });
+    writeFileSync(hang, '');
+    const pending = service.post<ProbeAnswer>('/probe/start', jumpProbe('probe-jump-cancel-probe', 'probe-jump-cancel'));
+    let isHeld = false;
+    for (let start = Date.now(); !isHeld; ) {
+      if (Date.now() - start > 5000) throw new Error('the probe lookup did not hold the server lock');
+      const attempt = await service.save({ id: 'probe-cancel-save', name: 'probe-cancel-save', host: '127.0.0.1', port: sshd.port, user: 'deploy', auth: 'key', keyPath: sshd.keyPath, secret: { kind: 'keep' } });
+      if (attempt.status === 400 && attempt.body.error?.code === 'BUSY') isHeld = true;
+      else await Bun.sleep(20);
+    }
+    const closeStart = Date.now();
+    await service.post('/probe/close', { probe: 'probe-jump-cancel-probe' });
+    expect(Date.now() - closeStart).toBeLessThan(1500);
+    const saveStart = Date.now();
+    const saved = await service.save({ id: 'probe-cancel-save', name: 'probe-cancel-save', host: '127.0.0.1', port: sshd.port, user: 'deploy', auth: 'key', keyPath: sshd.keyPath, secret: { kind: 'keep' } });
+    expect(saved.status).toBe(200);
+    expect(Date.now() - saveStart).toBeLessThan(1500);
+    const answer = await pending;
+    expect(answer.status).toBe(400);
+    expect(answer.body.error?.code).toBe('STALE');
+    rmSync(hang, { force: true });
+    expect((await service.post('/server/remove', { id: 'probe-cancel-save' })).status).toBe(200);
+  } finally {
+    rmSync(hang, { force: true });
+    jump.stop();
+  }
+}, 20_000);
 
 test('a probe with a signed agent key followed by a second step reports the second-code message once', async () => {
   const server = await startSecondStepServer();

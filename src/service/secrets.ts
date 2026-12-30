@@ -8,10 +8,10 @@ const attributes = (id: string) => ['service', 'openchamber-remote-ssh', 'server
 export const canSaveSecrets = () => (process.env.PATH ?? '').split(delimiter).some((folder) => existsSync(join(folder, 'secret-tool')));
 
 /** Null also when the keyring stays locked. The secret is then asked for. */
-export async function readSecret(id: string, timeoutMs = 60_000): Promise<string | null> {
+export async function readSecret(id: string, timeoutMs = 60_000, signal?: AbortSignal): Promise<string | null> {
   try {
     // The system may ask the user to unlock the keyring first.
-    return await runCommand('secret-tool', ['lookup', ...attributes(id)], { timeout: timeoutMs });
+    return await runCommand('secret-tool', ['lookup', ...attributes(id)], { timeout: timeoutMs, signal });
   } catch {
     return null;
   }

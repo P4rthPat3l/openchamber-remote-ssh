@@ -21,7 +21,7 @@ An OpenChamber extension that adds an SSH terminal and file browser to the right
 
 | Area | What you can do |
 | --- | --- |
-| Servers | Add, edit, group and remove saved servers. Sign in with a key file, a password, or a key held in your SSH agent. Hosts from `~/.ssh/config` are suggested while you type. A server can be shown in one project or in All projects. |
+| Servers | Add, edit, group and remove saved servers. Sign in with a key file, a password, or a key held in your SSH agent. Connect through another saved server as a jump host. Hosts from `~/.ssh/config` are suggested while you type. A server can be shown in one project or in All projects. |
 | Connection test | Test the host, sign-in and key from the form, and pick a remote folder, before saving. A new host asks you to trust its fingerprint before any password is sent. |
 | Terminal | Open a full interactive shell in the server's folder. It keeps running when you leave the panel or reload the window. Ctrl+F searches the scrollback. Zoom, clear or save the scrollback. |
 | Files | Browse folders, filter by name, edit and save text files, rename, create files and folders, and delete. Hidden files are listed, folders first. |
@@ -34,9 +34,10 @@ An OpenChamber extension that adds an SSH terminal and file browser to the right
 1. Press Add server, or the `+` on a group.
 2. Type a host. Matching hosts from `~/.ssh/config` appear. Choosing one fills in the host, port, user and key.
 3. Choose Private key, Password or SSH agent. A key kept outside `~/.ssh` is typed as a path. The passphrase field appears only when the key has one. SSH agent uses the keys loaded in your SSH agent and asks for no key file or passphrase.
-4. Press Test connection to check the values without saving. Compare a new host's fingerprint, then press Trust and test. Saving after a trusted test keeps that fingerprint.
-5. Press the folder button beside Folder on the server to pick a folder. It lists only folders, with Up, Home and Use this folder.
-6. Press Save or Save and connect. On the first connection without a test, compare the fingerprint with your hosting provider's and press Trust and connect. Tick Save password to keep the password or passphrase in the system keyring.
+4. To connect through another saved server, choose it in Jump host. Connect to that server once first so its fingerprint is trusted. A server that uses a jump host, or is not trusted yet, is disabled in the list. Jump host is saved with the target server and does not change its own host, sign-in method or folder.
+5. Press Test connection to check the values without saving. Compare a new host's fingerprint, then press Trust and test. Saving after a trusted test keeps that fingerprint. If the jump host needs a password or passphrase that is not saved, the test asks for it without saving it.
+6. Press the folder button beside Folder on the server to pick a folder. It lists only folders, with Up, Home and Use this folder.
+7. Press Save or Save and connect. On the first connection without a test, compare the fingerprint with your hosting provider's and press Trust and connect. Tick Save password to keep the password or passphrase in the system keyring. A jump host's password or passphrase is asked for when needed and is not saved from the target. To save it, connect to the jump server itself.
 
 Mistakes are checked when you press Save and shown under each field.
 
@@ -78,15 +79,14 @@ Mistakes are checked when you press Save and shown under each field.
 ### Manage servers
 
 - Edit opens the same form. Changes apply from the next connection. A new host or port asks for trust again. A new host, port or user also forgets the saved password.
-- Copy SSH command copies an `ssh` command with the user, host, port and key path. It never includes a password.
+- Copy SSH command copies an `ssh` command with the user, host, port and key path. It never includes a password. When the server has a jump host, it adds `-J <jump-user>@<jump-host>[:<jump-port>]` and no jump key or password. It refuses unsafe user or host details and copies nothing.
 - Disconnect asks first only while a file is being moved.
-- Remove closes the connection and deletes the entry, its fingerprint and any saved password. The key file and the server are not touched.
+- Remove closes the connection and deletes the entry, its fingerprint and any saved password. The key file and the server are not touched. Removing a server that another server uses as its jump host is refused until that server chooses another Jump host or None.
 
 ## Roadmap
 
 This release is manual only: the extension gives agents no tools and sends nothing to a chat. Planned additions, in rough order:
 
-- Jump hosts.
 - More than one terminal for a server.
 - macOS and Windows.
 - Agent access, chosen for each server. A new server starts with Read files allowed, and Ask each time is available.
@@ -117,7 +117,8 @@ Remote SSH has no analytics and no server of its own. It contacts a server only 
 
 ## Limits
 
-- No jump hosts or second sign-in code.
+- One jump host for each target, and it must be a saved, trusted server. There are no jump chains. Hosts from `~/.ssh/config` that use `ProxyJump` or `ProxyCommand` are not imported; add the jump server as a saved server instead.
+- No second sign-in code.
 - SSH agent sign-in uses the agent named by `SSH_AUTH_SOCK` on Linux and tries its keys in the agent's order. There is no key picker. An agent with many keys can exhaust a server's sign-in attempt limit, and FIDO/U2F security keys are not supported.
 - Test connection and Browse folders give up after 8 seconds. A saved password or passphrase that cannot be read in 3 seconds is asked for in the form for that test. A test does not save anything.
 - One terminal for each server.

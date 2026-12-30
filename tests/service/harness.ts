@@ -421,7 +421,14 @@ export async function startService(dataFolder = temporaryFolder(), { smallDisk, 
     warnings,
     save: (fields: Partial<SaveRequest> & Pick<SaveRequest, 'id'>) =>
       post<ChangeAnswer>('/server/save', { name: '', host: '127.0.0.1', port: 22, user: 'deploy', auth: 'key', keyPath: '', folder: '', directory: null, secret: { kind: 'keep' }, ...fields }),
-    connect: (id: string, secret: TypedSecret | null = null) => post('/connect', { id, secret }),
+    connect: async (id: string, secret: TypedSecret | null = null) => {
+      let challenge: string | null = null;
+      if (secret) {
+        const current = await server(id).catch(() => null);
+        if (current?.connection.status === 'secret') challenge = current.connection.challenge;
+      }
+      return post('/connect', { id, secret, challenge });
+    },
     /** Saves a server, trusts it and opens its terminal. */
     async open(sshd: Sshd, fields: Partial<SaveRequest> & Pick<SaveRequest, 'id'>): Promise<Server> {
       const saved = await this.save({ port: sshd.port, keyPath: sshd.keyPath, ...fields });

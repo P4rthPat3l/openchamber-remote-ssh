@@ -12,7 +12,7 @@ test('a host from ~/.ssh/config fills in the form, and one behind a jump host ca
   await page.goto('/');
   await press(page, 'servers-add-button');
   await page.getByTestId('server-form-host-input').pressSequentially('sho');
-  await expect(page.getByTestId('server-form-host-suggestion-shop-db')).toContainText('not supported yet');
+  await expect(page.getByTestId('server-form-host-suggestion-shop-db')).toContainText('not imported');
   await page.getByTestId('server-form-host-suggestion-shop-db').click({ force: true });
   await expect(page.getByTestId('server-form-user-input')).toHaveValue('');
   // By keyboard.

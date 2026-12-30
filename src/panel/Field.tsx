@@ -125,20 +125,63 @@ export function SecretField(props: Pick<FieldProps, 'testId' | 'label' | 'value'
   isSaved: boolean;
   canSave: boolean;
   onSavedChange: (isSaved: boolean) => void;
+  hideSave?: boolean;
 }) {
-  const { noun, isSaved, canSave, onSavedChange, ...field } = props;
+  const { noun, isSaved, canSave, onSavedChange, hideSave, ...field } = props;
   return (
     <>
       <Field {...field} isSecret />
-      <Checkbox
-        testId={`${props.testId}-save-checkbox`}
-        label={`Save ${noun}`}
-        checked={isSaved && canSave}
-        disabled={!canSave}
-        description={canSave ? undefined : 'Install libsecret-tools to save passwords.'}
-        onChange={onSavedChange}
-      />
+      {hideSave ? null : (
+        <Checkbox
+          testId={`${props.testId}-save-checkbox`}
+          label={`Save ${noun}`}
+          checked={isSaved && canSave}
+          disabled={!canSave}
+          description={canSave ? undefined : 'Install libsecret-tools to save passwords.'}
+          onChange={onSavedChange}
+        />
+      )}
     </>
+  );
+}
+
+export function SelectField(props: {
+  testId: string;
+  label: string;
+  value: string;
+  options: { value: string; label: string; isDisabled?: boolean }[];
+  onChange: (value: string) => void;
+  help?: string;
+  mistake?: string;
+}) {
+  const id = useId();
+  const note = props.mistake ?? props.help;
+  return (
+    <div className="field">
+      <label htmlFor={`${id}-select`}>{props.label}</label>
+      <div className="field-box">
+        <select
+          id={`${id}-select`}
+          className="oc-sdk oc-sdk-input"
+          data-testid={`${props.testId}-select`}
+          value={props.value}
+          aria-invalid={props.mistake !== undefined}
+          aria-describedby={note ? `${id}-note` : undefined}
+          onChange={(event) => props.onChange(event.target.value)}
+        >
+          {props.options.map((option) => (
+            <option key={option.value} value={option.value} disabled={option.isDisabled}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+      </div>
+      {note ? (
+        <span className={props.mistake ? 'help error' : 'help muted'} id={`${id}-note`} data-testid={props.mistake ? `${props.testId}-error` : undefined}>
+          {note}
+        </span>
+      ) : null}
+    </div>
   );
 }
 

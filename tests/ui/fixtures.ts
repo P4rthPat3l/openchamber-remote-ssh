@@ -12,8 +12,12 @@ export const test = base.extend<{ cleanup: void }>({
       const errors: string[] = [];
       page.on('pageerror', (error) => errors.push(error.message));
       await use();
-      const { body } = await (await page.request.post('/service/state', { data: { directory: process.cwd() } })).json();
-      for (const { id } of JSON.parse(body).servers) await page.request.post('/service/server/remove', { data: { id } });
+      for (let pass = 0; pass < 3; pass++) {
+        const { body } = await (await page.request.post('/service/state', { data: { directory: process.cwd() } })).json();
+        const servers = JSON.parse(body).servers as { id: string }[];
+        if (servers.length === 0) break;
+        for (const { id } of servers) await page.request.post('/service/server/remove', { data: { id } });
+      }
       expect(errors).toEqual([]);
     },
     { auto: true },

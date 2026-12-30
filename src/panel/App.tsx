@@ -2,7 +2,7 @@ import type { HostThemeTokens } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
 import { RiErrorWarningLine } from '@remixicon/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ChangeAnswer, ChangedEvent, Server, State, Transfer, TypedSecret } from '../contract.ts';
+import { jumpInfoOf, type ChangeAnswer, type ChangedEvent, type Server, type State, type Transfer, type TypedSecret } from '../contract.ts';
 import { ContextMenu, type MenuAt } from './ContextMenu.tsx';
 import { Dialog } from './Dialog.tsx';
 import { Button, Message, Spinner } from './kit.tsx';
@@ -10,10 +10,11 @@ import { ServerForm } from './ServerForm.tsx';
 import { Servers, type OpenMenu } from './Servers.tsx';
 import { ServerView, type Tab } from './ServerView.tsx';
 import { copy, messageOf, post, type Host } from './service.ts';
+import { sshCommand } from './ssh-command.ts';
 import { TransferBar } from './TransferBar.tsx';
 
-type View = { name: 'list' } | { name: 'form'; isForProject: boolean; server?: Server } | { name: 'server'; id: string; tab: Tab };
-export type Run = (path: string, body: { id: string; fingerprint?: string; secret?: TypedSecret | null }) => Promise<void>;
+type View = { name: 'list' } | { name: 'form'; isForProject: boolean; serverId?: string } | { name: 'server'; id: string; tab: Tab };
+export type Run = (path: string, body: { id: string; fingerprint?: string; secret?: TypedSecret | null; challenge?: string | null }) => Promise<boolean>;
 
 // Events announce every change. This covers one that was lost.
 const REFRESH = 10_000;
@@ -66,13 +67,16 @@ export function App({ host }: { host: Host }) {
   });
 
   const run: Run = async (path, body) => {
+    let isDone = false;
     try {
       const { warning } = await post<Partial<ChangeAnswer>>(host, path, body);
       if (warning) await host.toast({ kind: 'error', message: warning });
+      isDone = true;
     } catch (error) {
       await host.toast({ kind: 'error', message: messageOf(error) });
     }
     refresh();
+    return isDone;
   };
 
   if (!theme || (!state && !failure)) {
@@ -92,6 +96,7 @@ export function App({ host }: { host: Host }) {
     );
   }
   const openServer = shown.name === 'server' ? state.servers.find(({ id }) => id === shown.id) : undefined;
+  const editingServer = shown.name === 'form' && shown.serverId ? state.servers.find(({ id }) => id === shown.serverId) : undefined;
   const connect = (id: string, secret: TypedSecret | null = null, tab: Tab = 'terminal') => {
     setView({ name: 'server', id, tab });
     void run('/connect', { id, secret });
@@ -109,7 +114,7 @@ export function App({ host }: { host: Host }) {
     return job?.status === 'running' && job.serverId === server.id ? job : null;
   };
   const disconnect = (server: Server) => void run('/disconnect', { id: server.id });
-  const edit = (server: Server) => setView({ name: 'form', isForProject: server.project !== null, server });
+  const edit = (server: Server) => setView({ name: 'form', isForProject: server.project !== null, serverId: server.id });
   const unsavedFor = (server: Server) => (openServer?.id === server.id ? dirtyFile : null);
   const openMenu: OpenMenu = (server, at) => {
     const dirty = unsavedFor(server);
@@ -128,7 +133,15 @@ export function App({ host }: { host: Host }) {
                 })
               : edit(server),
         },
-        { id: 'copy', label: 'Copy SSH command', onPick: () => void copy(host, sshCommand(server)) },
+        {
+          id: 'copy',
+          label: 'Copy SSH command',
+          onPick: () => {
+            const result = sshCommand(server);
+            if ('error' in result) void host.toast({ kind: 'error', message: result.error });
+            else void copy(host, result.command);
+          },
+        },
         ...(['connecting', 'connected'].includes(server.connection.status)
           ? [{ id: 'disconnect', label: 'Disconnect', onPick: () => (stoppedBy(server) || dirty ? setDisconnecting(server) : disconnect(server)) }]
           : []),
@@ -149,7 +162,8 @@ export function App({ host }: { host: Host }) {
       {shown.name === 'form' ? (
         <ServerForm
           host={host}
-          server={shown.server}
+          server={editingServer}
+          jumpOptions={state.servers.map(jumpInfoOf)}
           directory={state.project === null ? null : (directory ?? null)}
           isForProject={shown.isForProject}
           canSaveSecrets={state.canSaveSecrets}
@@ -220,10 +234,13 @@ export function App({ host }: { host: Host }) {
           isDestructive
           onCancel={() => setRemoving(undefined)}
           onConfirm={() => {
+            const server = removing;
             setRemoving(undefined);
-            setDirtyFile(null);
-            setView({ name: 'list' });
-            void run('/server/remove', { id: removing.id });
+            void run('/server/remove', { id: server.id }).then((isRemoved) => {
+              if (!isRemoved) return;
+              setDirtyFile(null);
+              setView({ name: 'list' });
+            });
           }}
         />
       ) : null}
@@ -235,13 +252,6 @@ export function App({ host }: { host: Host }) {
 function stoppingText(job: Transfer | null): string {
   if (!job) return '';
   return job.kind === 'delete' ? ` Deleting ${job.name} stops.` : ` The ${job.kind} of ${job.name} stops.`;
-}
-
-const shellWord = (text: string) => (/^[\w@%+=:,./~-]+$/.test(text) ? text : `'${text.replaceAll("'", "'\\''")}'`);
-
-/** For another terminal. It holds no password. */
-function sshCommand({ auth, keyPath, port, user, host }: Server): string {
-  return ['ssh', ...(auth === 'key' ? ['-i', shellWord(keyPath)] : []), ...(port === 22 ? [] : ['-p', String(port)]), '--', shellWord(`${user}@${host}`)].join(' ');
 }
 
 function useServers(host: Host, directory: string | null | undefined) {

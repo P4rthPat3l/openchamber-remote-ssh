@@ -1,7 +1,7 @@
 import type { HostThemeTokens } from '@openchamber/sdk';
 import { RiArrowLeftLine, RiErrorWarningLine, RiLoader4Line, RiMoreFill, RiShutDownLine } from '@remixicon/react';
-import { useRef, useState } from 'react';
-import type { Server, Transfer, TypedSecret } from '../contract.ts';
+import { useEffect, useRef, useState } from 'react';
+import type { JumpInfo, Server, Transfer, TypedSecret } from '../contract.ts';
 import type { Run } from './App.tsx';
 import { below } from './ContextMenu.tsx';
 import { Dialog } from './Dialog.tsx';
@@ -37,8 +37,19 @@ export function ServerView(props: {
 }) {
   const { server, run, tab } = props;
   const { connection, shell, id } = server;
-  // Kept here, because the question closes while a password is tried.
-  const [isSecretSaved, setIsSecretSaved] = useState(server.hasSecret);
+  const [isTargetSecretSaved, setIsTargetSecretSaved] = useState(server.hasSecret);
+  const lastSecretRole = useRef<'jump' | 'target' | null>(null);
+  const secretRole = connection.status === 'secret' ? (connection.jump ? 'jump' : 'target') : null;
+  useEffect(() => {
+    if (secretRole) {
+      if (lastSecretRole.current !== secretRole) {
+        if (secretRole === 'target') setIsTargetSecretSaved(server.hasSecret);
+        lastSecretRole.current = secretRole;
+      }
+    } else if (connection.status !== 'connecting') {
+      lastSecretRole.current = null;
+    }
+  }, [secretRole, connection.status, server.hasSecret]);
   const [isAskingToLeave, setIsAskingToLeave] = useState(false);
   const [isAskingToReconnect, setIsAskingToReconnect] = useState(false);
   const status = statusOf(server) ?? { text: 'Not connected', tone: 'muted' };
@@ -137,8 +148,8 @@ export function ServerView(props: {
         <ConnectionState
           server={server}
           canSaveSecrets={props.canSaveSecrets}
-          isSecretSaved={isSecretSaved}
-          onSecretSavedChange={setIsSecretSaved}
+          isTargetSecretSaved={isTargetSecretSaved}
+          onTargetSecretSavedChange={setIsTargetSecretSaved}
           run={run}
           onBack={props.onBack}
           onEdit={props.onEdit}
@@ -177,9 +188,23 @@ export function ServerView(props: {
 }
 
 /** What stands in the place of the terminal until there is one. */
-type SecretSaving = { canSaveSecrets: boolean; isSecretSaved: boolean; onSecretSavedChange: (isSaved: boolean) => void };
-
-function ConnectionState({ server, run, onBack, onEdit, ...saving }: SecretSaving & { server: Server; run: Run; onBack: () => void; onEdit: () => void }) {
+function ConnectionState({
+  server,
+  canSaveSecrets,
+  isTargetSecretSaved,
+  onTargetSecretSavedChange,
+  run,
+  onBack,
+  onEdit,
+}: {
+  server: Server;
+  canSaveSecrets: boolean;
+  isTargetSecretSaved: boolean;
+  onTargetSecretSavedChange: (isSaved: boolean) => void;
+  run: Run;
+  onBack: () => void;
+  onEdit: () => void;
+}) {
   const { id, host, connection } = server;
   const connect = () => void run('/connect', { id, secret: null });
   const cancel = () => {
@@ -230,7 +255,19 @@ function ConnectionState({ server, run, onBack, onEdit, ...saving }: SecretSavin
     );
   }
   if (connection.status === 'secret') {
-    return <SecretDialog server={server} isWrong={connection.isWrong} {...saving} onCancel={cancel} onConnect={(secret) => void run('/connect', { id, secret })} />;
+    return (
+      <SecretDialog
+        key={connection.challenge}
+        server={server}
+        jump={connection.jump}
+        isWrong={connection.isWrong}
+        canSaveSecrets={canSaveSecrets}
+        isSecretSaved={isTargetSecretSaved}
+        onSecretSavedChange={onTargetSecretSavedChange}
+        onCancel={cancel}
+        onConnect={(secret) => void run('/connect', { id, secret, challenge: connection.challenge })}
+      />
+    );
   }
   if (connection.status === 'failed') {
     return (
@@ -248,35 +285,63 @@ function ConnectionState({ server, run, onBack, onEdit, ...saving }: SecretSavin
 }
 
 /** Asks for what is not saved, or was wrong. */
-function SecretDialog(props: SecretSaving & { server: Server; isWrong: boolean; onCancel: () => void; onConnect: (secret: TypedSecret) => void }) {
-  const { server, isWrong, canSaveSecrets, isSecretSaved, onCancel } = props;
+function SecretDialog(props: {
+  server: Server;
+  jump?: JumpInfo;
+  isWrong: boolean;
+  canSaveSecrets: boolean;
+  isSecretSaved: boolean;
+  onSecretSavedChange: (isSaved: boolean) => void;
+  onCancel: () => void;
+  onConnect: (secret: TypedSecret) => void;
+}) {
+  const { server, jump, isWrong, canSaveSecrets, isSecretSaved, onCancel } = props;
   const [value, setValue] = useState('');
-  const noun = server.auth === 'key' ? 'passphrase' : 'password';
+  const auth = jump ? jump.auth : server.auth;
+  const keyPath = jump ? jump.keyPath : server.keyPath;
+  const jumpName = jump ? jump.name || jump.host : '';
+  const noun = auth === 'key' ? 'passphrase' : 'password';
   const connect = () => {
-    if (value) props.onConnect({ value, isSaved: isSecretSaved && canSaveSecrets });
+    if (value) props.onConnect({ value, isSaved: jump ? false : isSecretSaved && canSaveSecrets });
   };
-  const mistake = server.auth === 'key' ? 'This passphrase does not open the key. Try again.' : 'The server did not accept this password. Try again.';
+  const mistake =
+    auth === 'key'
+      ? jump
+        ? "This passphrase does not open the jump host's key. Try again."
+        : 'This passphrase does not open the key. Try again.'
+      : jump
+        ? 'The jump host did not accept this password. Try again.'
+        : 'The server did not accept this password. Try again.';
   return (
     <Dialog
       testId="server-secret"
-      title={server.auth === 'key' ? `Passphrase for ${server.keyPath}` : `Password for ${server.name}`}
-      body={`Signing in as ${server.user} on ${server.host}.`}
+      title={
+        jump
+          ? auth === 'key'
+            ? `Passphrase for jump host ${jumpName}`
+            : `Password for jump host ${jumpName}`
+          : auth === 'key'
+            ? `Passphrase for ${keyPath}`
+            : `Password for ${server.name}`
+      }
+      body={jump ? `Jump host for ${server.name}. Signing in as ${jump.user} on ${jump.host}.` : `Signing in as ${server.user} on ${server.host}.`}
       confirmLabel="Connect"
       onCancel={onCancel}
       onConfirm={connect}
     >
       <SecretField
         testId="server-secret-value"
-        label={server.auth === 'key' ? 'Passphrase' : 'Password'}
+        label={auth === 'key' ? 'Passphrase' : 'Password'}
         noun={noun}
         value={value}
         onChange={setValue}
         mistake={isWrong && !value ? mistake : undefined}
         hasFocus
         onEnter={connect}
-        isSaved={isSecretSaved}
+        isSaved={jump ? false : isSecretSaved}
         canSave={canSaveSecrets}
         onSavedChange={props.onSecretSavedChange}
+        hideSave={Boolean(jump)}
       />
     </Dialog>
   );

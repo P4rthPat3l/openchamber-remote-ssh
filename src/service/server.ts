@@ -26,7 +26,7 @@ import {
   trustRequest,
   uploadCheckRequest,
   uploadRequest,
-  type ChangeAnswer,
+  jumpInfoOf,
   type ErrorAnswer,
   type SaveRequest,
   type State,
@@ -34,13 +34,15 @@ import {
 import { connect, disconnect, entryOf, forgetConnection, NOT_DELETED, NOT_SAVED, openShellOf, shellOf, trust } from './connections.ts';
 import { messageOf, ServiceError } from './errors.ts';
 import { announceState } from './events.ts';
+import { jumpProblem } from './jump.ts';
+import { tryServerChange } from './server-lock.ts';
 import { createFile, createFolder, listFolder, readRemoteFile, renameItem, saveRemoteFile } from './files.ts';
 import { addFolder, listLocal, saveTerminalLog } from './local.ts';
 import { closeProbe, listProbe, startProbe, trustFromProbe } from './probe.ts';
 import { projectOf } from './project.ts';
 import { canSaveSecrets, clearSecret, storeSecret } from './secrets.ts';
 import { readHosts, readKey, readKeys } from './ssh-config.ts';
-import { changeServers, findServer, isSameTarget, readServers } from './store.ts';
+import { changeServers, isSameTarget, readServers } from './store.ts';
 import { endOf, readShell, resizeShell, writeShell } from './terminal.ts';
 import { cancelTransfer, checkUpload, dismissTransfer, forgetTransfer, readTransfer, requireNoDelete, requireNoTransfer, retryTransfer, startDelete, startDownload, startUpload, uploadPart } from './transfers.ts';
 
@@ -50,60 +52,89 @@ if (!port || !token) throw new Error('OPENCHAMBER_SERVICE_PORT and OPENCHAMBER_S
 
 async function readState(directory: string | null): Promise<State> {
   const project = directory && (await projectOf(directory));
-  const servers = readServers()
+  const all = readServers();
+  const servers = all
     .filter((server) => server.project === null || server.project === project)
     .map((server) => {
       const { connection, shell } = entryOf(server.id);
-      return { ...server, connection, shell: shell && { id: shell.id, end: endOf(shell) } };
+      const jump = server.jumpId === null ? null : (all.find((candidate) => candidate.id === server.jumpId) ?? null);
+      return { ...server, connection, shell: shell && { id: shell.id, end: endOf(shell) }, jump: jump ? jumpInfoOf(jump) : null };
     });
   return { project, canSaveSecrets: canSaveSecrets(), servers, transfer: readTransfer() };
 }
 
-async function saveServer({ directory, secret, probe, ...fields }: SaveRequest): Promise<ChangeAnswer> {
-  if (fields.auth === 'key' && !(await readKey(fields.keyPath))) {
-    throw new ServiceError('BAD_FIELD', 'The key was not found.', { keyPath: 'No private key here. Check the path or choose a key.' });
+async function lockedChange<T>(work: () => Promise<T>): Promise<T> {
+  const release = tryServerChange();
+  if (!release) throw new ServiceError('BUSY', 'Another server change is in progress. Try again.');
+  try {
+    return await work();
+  } finally {
+    release();
   }
-  const { id } = fields;
-  const project = directory && (await projectOf(directory));
-  const old = readServers().find((server) => server.id === id);
-  const hasMoved = old !== undefined && (old.host !== fields.host || old.port !== fields.port);
-  const isOther = old !== undefined && !isSameTarget(old, fields);
-  const tested = trustFromProbe(probe, fields.host, fields.port);
-  const name = fields.name || fields.host;
-  let hasSecret = secret.kind === 'keep' && !isOther && old?.hasSecret === true;
-  let warning: string | null = null;
-  if (secret.kind === 'set') {
-    hasSecret = await storeSecret(id, name, secret.value);
-    if (!hasSecret) {
-      warning = NOT_SAVED;
-      // An older one may still be there.
-      await clearSecret(id);
-    }
-  } else if (old?.hasSecret && !hasSecret && !(await clearSecret(id))) {
-    warning = NOT_DELETED;
-  }
-  // The panel makes the id, so a save repeated after a lost answer does not add a second server.
-  await changeServers((servers) => {
-    const before = servers.find((server) => server.id === id);
-    const saved = { ...fields, name, project, hasSecret, trust: tested ?? ((!hasMoved && before?.trust) || null) };
-    return before ? servers.map((server) => (server === before ? saved : server)) : [...servers, saved];
-  });
-  // An open attempt or question is about the old values. A session stays, and so does the output of an ended one.
-  if (isOther && !['connected', 'ended'].includes(entryOf(id).connection.status)) disconnect(id);
-  announceState();
-  return { warning };
 }
 
-async function removeServer(id: string): Promise<ChangeAnswer> {
-  const server = findServer(id);
-  forgetTransfer(id);
-  forgetConnection(id);
-  await changeServers((servers) => servers.filter((candidate) => candidate.id !== id));
-  announceState();
-  // Also without `hasSecret`, because an earlier save may have failed halfway.
-  const isCleared = await clearSecret(id);
-  return { warning: server.hasSecret && !isCleared ? NOT_DELETED : null };
-}
+const saveServer = (request: SaveRequest) =>
+  lockedChange(async () => {
+    const { directory, secret, probe, ...fields } = request;
+    const { id } = fields;
+    const servers = readServers();
+    const problem = jumpProblem(servers, id, fields.jumpId);
+    if (problem) throw new ServiceError('BAD_FIELD', 'The jump host cannot be used.', { jumpId: problem });
+    if (fields.auth === 'key' && !(await readKey(fields.keyPath))) {
+      throw new ServiceError('BAD_FIELD', 'The key was not found.', { keyPath: 'No private key here. Check the path or choose a key.' });
+    }
+    const project = directory && (await projectOf(directory));
+    const old = servers.find((server) => server.id === id);
+    const hasMoved = old !== undefined && (old.host !== fields.host || old.port !== fields.port);
+    const isOther = old !== undefined && !isSameTarget(old, fields);
+    const isAttemptOther = isOther || (old !== undefined && old.jumpId !== fields.jumpId);
+    const tested = trustFromProbe(probe, fields.host, fields.port);
+    const name = fields.name || fields.host;
+    let hasSecret = secret.kind === 'keep' && !isOther && old?.hasSecret === true;
+    let warning: string | null = null;
+    let isSecretDecision = secret.kind !== 'keep';
+    if (secret.kind === 'set') {
+      hasSecret = await storeSecret(id, name, secret.value);
+      if (!hasSecret) {
+        warning = NOT_SAVED;
+        // An older one may still be there.
+        await clearSecret(id);
+      }
+    } else if (old?.hasSecret && !hasSecret) {
+      isSecretDecision = true;
+      if (!(await clearSecret(id))) warning = NOT_DELETED;
+    }
+    const secretRevision = (old?.secretRevision ?? 0) + (isSecretDecision ? 1 : 0);
+    // The panel makes the id, so a save repeated after a lost answer does not add a second server.
+    await changeServers((latest) => {
+      const before = latest.find((server) => server.id === id);
+      const saved = { ...fields, name, project, hasSecret, secretRevision, trust: tested ?? ((!hasMoved && before?.trust) || null) };
+      return before ? latest.map((server) => (server === before ? saved : server)) : [...latest, saved];
+    });
+    // An open attempt or question is about the old values. A session stays, and so does the output of an ended one.
+    if (isAttemptOther && !['connected', 'ended'].includes(entryOf(id).connection.status)) disconnect(id);
+    announceState();
+    return { warning };
+  });
+
+const removeServer = (id: string) =>
+  lockedChange(async () => {
+    const servers = readServers();
+    const server = servers.find((candidate) => candidate.id === id);
+    if (!server) throw new ServiceError('NOT_FOUND', 'This server was removed.');
+    const dependents = servers.filter((candidate) => candidate.jumpId === id);
+    if (dependents.length > 0) {
+      const names = dependents.map((candidate) => candidate.name || candidate.host).join(', ');
+      throw new ServiceError('CONFLICT', `This server is used as a jump host by ${names}. Change their Jump host first.`);
+    }
+    forgetTransfer(id);
+    forgetConnection(id);
+    await changeServers((latest) => latest.filter((candidate) => candidate.id !== id));
+    announceState();
+    // Also without `hasSecret`, because an earlier save may have failed halfway.
+    const isCleared = await clearSecret(id);
+    return { warning: server.hasSecret && !isCleared ? NOT_DELETED : null };
+  });
 
 // The host stops the service, and with it every session, when a text route takes 20 seconds. Slow work is
 // started here and reported through the state.
@@ -113,8 +144,9 @@ const routes = new Map<string, (body: unknown, query: URLSearchParams) => unknow
   ['/server/remove', (body) => removeServer(serverRequest.parse(body).id)],
   ['/probe/start', (body) => startProbe(probeStartRequest.parse(body))],
   ['/probe/list', (body) => listProbe(probeListRequest.parse(body))],
-  ['/probe/close', (body) => {
-    closeProbe(probeCloseRequest.parse(body).probe);
+  ['/probe/close', async (body) => {
+    const { probe, keepTrust } = probeCloseRequest.parse(body);
+    await closeProbe(probe, keepTrust);
   }],
   ['/ssh/suggestions', async () => {
     const [hosts, keys] = await Promise.all([readHosts(), readKeys()]);
@@ -122,8 +154,8 @@ const routes = new Map<string, (body: unknown, query: URLSearchParams) => unknow
   }],
   ['/ssh/key', async (body) => ({ key: await readKey(keyRequest.parse(body).path) })],
   ['/connect', (body) => {
-    const { id, secret } = connectRequest.parse(body);
-    return connect(id, secret);
+    const { id, secret, challenge } = connectRequest.parse(body);
+    return connect(id, secret, challenge);
   }],
   ['/trust', (body) => {
     const { id, fingerprint } = trustRequest.parse(body);

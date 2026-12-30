@@ -60,8 +60,8 @@ test('a saved password signs in, also after a restart, and is only in the keyrin
 
 test('a password that is not saved is asked for, and one typed is saved only once the server took it', async () => {
   await service.save(admin('asked'));
-  expect((await signIn('asked')).connection).toEqual({ status: 'secret', isWrong: false });
-  expect((await signIn('asked', { value: 'wrong', isSaved: true })).connection).toEqual({ status: 'secret', isWrong: true });
+  expect((await signIn('asked')).connection).toMatchObject({ status: 'secret', isWrong: false, challenge: expect.any(String) });
+  expect((await signIn('asked', { value: 'wrong', isSaved: true })).connection).toMatchObject({ status: 'secret', isWrong: true, challenge: expect.any(String) });
   expect(kept('asked')).toBeNull();
   expect((await signIn('asked', { value: PASSWORD, isSaved: true })).connection.status).toBe('connected');
   await within(async () => (await service.server('asked')).hasSecret);
@@ -77,15 +77,15 @@ test('a wrong saved password is sent once and stays until another one works', as
   await service.save(admin('stale', { secret: { kind: 'set', value: 'old' } }));
   const failures = () => sshd.log().match(/Failed password for admin/g)?.length ?? 0;
   const before = failures();
-  expect((await signIn('stale')).connection).toEqual({ status: 'secret', isWrong: true });
+  expect((await signIn('stale')).connection).toMatchObject({ status: 'secret', isWrong: true, challenge: expect.any(String) });
   expect(failures()).toBe(before + 1);
   expect(kept('stale')).toBe('old');
 });
 
 test('a key with a passphrase asks for it, and says when it is wrong', async () => {
   await service.save({ id: 'locked', port: sshd.port, keyPath: sshd.lockedKeyPath });
-  expect((await signIn('locked')).connection).toEqual({ status: 'secret', isWrong: false });
-  expect((await signIn('locked', { value: 'no', isSaved: false })).connection).toEqual({ status: 'secret', isWrong: true });
+  expect((await signIn('locked')).connection).toMatchObject({ status: 'secret', isWrong: false, challenge: expect.any(String) });
+  expect((await signIn('locked', { value: 'no', isSaved: false })).connection).toMatchObject({ status: 'secret', isWrong: true, challenge: expect.any(String) });
   expect((await signIn('locked', { value: 'open sesame', isSaved: false })).connection.status).toBe('connected');
 });
 
@@ -96,7 +96,7 @@ test('a keyring that refuses still saves the server and warns', async () => {
     const { status, body } = await service.save(admin('unkept', { secret: { kind: 'set', value: PASSWORD } }));
     expect(status).toBe(200);
     expect(body.warning).toContain('not saved');
-    expect((await signIn('unkept')).connection).toEqual({ status: 'secret', isWrong: false });
+    expect((await signIn('unkept')).connection).toMatchObject({ status: 'secret', isWrong: false, challenge: expect.any(String) });
     // Saving after the sign-in fails too, and the session stays.
     expect((await signIn('unkept', { value: PASSWORD, isSaved: true })).connection.status).toBe('connected');
     await within(() => service.warnings.length > 0);
@@ -116,7 +116,7 @@ test('a password that could not be replaced is deleted with the server', async (
   expect(kept('replaced')).toBeNull();
 });
 
-test('a password saved slowly does not reach a server that was edited or removed meanwhile', async () => {
+test('a slow password save makes a concurrent server edit busy, and a retry still clears the password', async () => {
   const slow = join(service.keyring, 'slow');
   for (const id of ['edited', 'removed']) {
     await service.save(admin(id));
@@ -125,10 +125,17 @@ test('a password saved slowly does not reach a server that was edited or removed
     writeFileSync(slow, '');
     await service.connect(id, { value: PASSWORD, isSaved: true });
     await service.settled(id, 'connected');
-    if (id === 'edited') await service.save(admin(id, { host: 'localhost' }));
-    else await service.post('/server/remove', { id });
-    await Bun.sleep(2500);
-    rmSync(slow);
+    const apply = () => (id === 'edited' ? service.save(admin(id, { host: 'localhost' })) : service.post('/server/remove', { id }));
+    let answer = await apply();
+    if (answer.body.error?.code === 'BUSY') {
+      rmSync(slow);
+      await Bun.sleep(1200);
+      answer = await apply();
+    } else {
+      rmSync(slow);
+    }
+    expect(answer.status).toBe(200);
+    await Bun.sleep(100);
     expect({ id, kept: kept(id) }).toEqual({ id, kept: null });
   }
   expect((await service.server('edited')).hasSecret).toBe(false);
@@ -219,7 +226,7 @@ test('a server that only asks by question gets the password', async () => {
     ask(context, told, [{ prompt: '(admin@host) Password: ', echo: false }], ([answer]) => (answer === PASSWORD ? context.accept() : context.reject(['keyboard-interactive']))),
   );
   await service.save(admin('question', { port: server.port }));
-  expect((await signIn('question', { value: 'wrong', isSaved: false })).connection).toEqual({ status: 'secret', isWrong: true });
+  expect((await signIn('question', { value: 'wrong', isSaved: false })).connection).toMatchObject({ status: 'secret', isWrong: true, challenge: expect.any(String) });
   expect((await signIn('question', { value: PASSWORD, isSaved: false })).connection.status).toBe('connected');
   await service.post('/disconnect', { id: 'question' });
   server.stop();
@@ -273,7 +280,7 @@ test('a list saved by version 0.1.0 is still read', async () => {
   const old = { id: 'old', name: 'old', host: '127.0.0.1', port: sshd.port, user: 'deploy', keyPath: sshd.keyPath, folder: '', project: null, trust: null };
   writeFileSync(join(folder, 'servers.json'), JSON.stringify({ version: 1, servers: [old] }));
   const later = await startService(folder);
-  expect(await later.server('old')).toMatchObject({ auth: 'key', hasSecret: false });
+  expect(await later.server('old')).toMatchObject({ auth: 'key', hasSecret: false, jumpId: null, secretRevision: 0 });
   later.stop();
 });
 

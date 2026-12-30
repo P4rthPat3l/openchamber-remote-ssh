@@ -15,6 +15,8 @@ const serverFields = {
   keyPath: line,
   /** Where Terminal and Files open. Empty is the home folder. */
   folder: line,
+  /** The saved server this one connects through, or null. */
+  jumpId: id.nullable().default(null),
 };
 
 export const stateRequest = z.object({ directory: z.string().nullable() });
@@ -45,12 +47,14 @@ export const probeStartRequest = z
     keyPath: serverFields.keyPath,
     secret: z.discriminatedUnion('kind', [z.object({ kind: z.literal('none') }), z.object({ kind: z.literal('saved') }), z.object({ kind: z.literal('typed'), value: z.string().min(1) })]),
     acceptFingerprint: z.string().min(1).nullable().default(null),
+    jumpId: id.nullable().default(null),
+    jumpSecret: z.discriminatedUnion('kind', [z.object({ kind: z.literal('none') }), z.object({ kind: z.literal('typed'), value: z.string().min(1), identity: z.string().min(1) })]).default({ kind: 'none' }),
   })
   .refine(({ auth, keyPath }) => auth !== 'key' || keyPath, { path: ['keyPath'], message: 'Choose a key or type its path.', when: () => true });
 export const probeListRequest = z.object({ probe: id, path: z.string() });
-export const probeCloseRequest = z.object({ probe: id });
+export const probeCloseRequest = z.object({ probe: id, keepTrust: z.boolean().default(false) });
 export const serverRequest = z.object({ id });
-export const connectRequest = z.object({ id, secret: z.object({ value: z.string(), isSaved: z.boolean() }).nullable() });
+export const connectRequest = z.object({ id, secret: z.object({ value: z.string(), isSaved: z.boolean() }).nullable(), challenge: id.nullable().default(null) });
 export const filesRequest = z.object({ id, path: z.string() });
 const fileName = z.string().refine((name) => !['', '.', '..'].includes(name) && !/[/\0]/.test(name), 'A name cannot be empty, . or .., or hold /.');
 /** One item of one folder, so that nothing else can be meant, such as the folder itself or one above it. */
@@ -100,6 +104,7 @@ export type ProbeListRequest = z.infer<typeof probeListRequest>;
 export type ProbeAnswer =
   | { status: 'connected' }
   | { status: 'trust'; fingerprint: string; trusted: { fingerprint: string; at: number } | null }
+  | { status: 'jump-secret'; kind: 'password' | 'passphrase'; isWrong: boolean; identity: string }
   | { status: 'failed'; title: string; message: string };
 export type FilesRequest = z.infer<typeof filesRequest>;
 export type RenameRequest = z.infer<typeof renameRequest>;
@@ -127,6 +132,7 @@ export const storeSchema = z.object({
       // Version 0.1.0 had neither.
       auth: serverFields.auth.default('key'),
       hasSecret: z.boolean().default(false),
+      secretRevision: z.number().int().min(0).default(0),
       project: z.string().nullable(),
       trust: z.object({ type: z.string(), fingerprint: z.string(), at: z.number() }).nullable(),
     }),
@@ -135,12 +141,42 @@ export const storeSchema = z.object({
 
 export type StoredServer = z.infer<typeof storeSchema>['servers'][number];
 
+export type JumpInfo = {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  user: string;
+  auth: StoredServer['auth'];
+  keyPath: string;
+  hasSecret: boolean;
+  trust: StoredServer['trust'];
+  jumpId: string | null;
+};
+
+export const jumpInfoOf = (server: StoredServer): JumpInfo => ({
+  id: server.id,
+  name: server.name,
+  host: server.host,
+  port: server.port,
+  user: server.user,
+  auth: server.auth,
+  keyPath: server.keyPath,
+  hasSecret: server.hasSecret,
+  trust: server.trust,
+  jumpId: server.jumpId,
+});
+
+/** The jump configuration a typed or saved jump secret belongs to. */
+export const jumpIdentityOf = (jump: Pick<JumpInfo, 'id' | 'host' | 'port' | 'user' | 'auth' | 'keyPath' | 'trust'>): string =>
+  JSON.stringify([jump.id, jump.host, jump.port, jump.user, jump.auth, jump.keyPath, jump.trust?.fingerprint ?? null]);
+
 export type Connection =
   | { status: 'idle' }
   | { status: 'connecting' }
   | { status: 'trust'; fingerprint: string; trusted: { fingerprint: string; at: number } | null }
-  /** Waits for a password or passphrase that is not saved, or was wrong. */
-  | { status: 'secret'; isWrong: boolean }
+  /** Waits for a password or passphrase that is not saved, or was wrong. `jump` marks the jump host's question. */
+  | { status: 'secret'; isWrong: boolean; challenge: string; jump?: JumpInfo }
   | { status: 'connected' }
   | { status: 'failed'; title: string; message: string }
   | { status: 'ended'; reason: 'lost' | 'exit'; at: number };
@@ -149,6 +185,8 @@ export type Server = StoredServer & {
   connection: Connection;
   /** `end` is the position after the last character of its output. */
   shell: { id: string; end: number } | null;
+  /** The jump server this one uses, when it still exists. */
+  jump: JumpInfo | null;
 };
 
 export type State = { project: string | null; canSaveSecrets: boolean; servers: Server[]; transfer: Transfer | null };

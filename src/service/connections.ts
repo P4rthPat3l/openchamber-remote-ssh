@@ -1,14 +1,34 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { Client, utils, type AuthenticationType, type AuthHandlerMiddleware, type ParsedKey, type ServerHostKeyAlgorithm, type SFTPWrapper } from 'ssh2';
-import type { Connection, StoredServer, TypedSecret } from '../contract.ts';
+import { Client, utils, type AuthenticationType, type AuthHandlerMiddleware, type ClientChannel, type ParsedKey, type ServerHostKeyAlgorithm, type SFTPWrapper } from 'ssh2';
+import { jumpIdentityOf, jumpInfoOf, type Connection, type JumpInfo, type StoredServer, type TypedSecret } from '../contract.ts';
+import { agentSocketPath, canReachAgent, CancellableAgent } from './agent.ts';
 import { messageOf, ServiceError } from './errors.ts';
 import { announceOutput, announceState, warn } from './events.ts';
+import {
+  jumpAgentFailure,
+  jumpAgentRefused,
+  jumpAgentUnavailable,
+  jumpChangedFingerprint,
+  jumpClosed,
+  jumpClosedBeforeTerminal,
+  jumpKeyMissing,
+  jumpKeyRefused,
+  jumpKeyUnusable,
+  jumpMissing,
+  jumpNotAllowed,
+  jumpNotTrusted,
+  jumpSecondStep,
+  jumpTimedOut,
+  jumpUnavailable,
+  jumpUnreachable,
+  readJumpRecord,
+} from './jump.ts';
 import { clearSecret, readSecret, storeSecret } from './secrets.ts';
+import { acquireServerChange, tryServerChange } from './server-lock.ts';
 import { expandHome, needsPassphrase } from './ssh-config.ts';
 import { changeServers, findServer, isSameTarget, readServers } from './store.ts';
 import { endOf, openShell, type Shell } from './terminal.ts';
-import { agentSocketPath, canReachAgent, CancellableAgent } from './agent.ts';
 
 export const NOT_SAVED = 'The password or passphrase was not saved, because the system keyring did not take it. You will be asked for it when you connect.';
 export const NOT_DELETED = 'The password or passphrase could not be deleted from the system keyring. Delete it in your system\'s password app.';
@@ -19,164 +39,532 @@ const agentSignMessage = (host: string) => `The SSH agent did not sign with the 
 const AUTH_NOUN = { key: 'the key', password: 'the password', agent: 'the agent key' } as const;
 export const secondStepMessage = (host: string, auth: StoredServer['auth']) => `${host} asks for something besides ${AUTH_NOUN[auth]}, such as a second code.`;
 
+const NETWORK_TIMEOUT = 20_000;
+
+type ConnectionUpdate = Exclude<Connection, { status: 'secret' }> | { status: 'secret'; isWrong: boolean; jump?: JumpInfo };
+
 export type Entry = {
   connection: Connection;
+  /** The attempt or connected session that owns the current client. */
+  attempt: symbol | null;
   /** The client that is connecting or connected. Work of any other client is ignored. */
   client: Client | null;
   /** The local agent requests of that attempt, if it uses SSH agent. */
   agent: CancellableAgent | null;
-  /** Aborts when that client is given up, also before it has closed. */
+  /** The jump connection of the target attempt or session. */
+  jumpClient: Client | null;
+  jumpChannel: ClientChannel | null;
+  jumpAgent: CancellableAgent | null;
+  /** Aborts when that attempt is given up, also before it has closed. */
   closing: AbortController;
   shell: Shell | null;
   /** The channel for files, opened on first use. */
   sftp: Promise<SFTPWrapper> | null;
   /** The kind of the key that the open trust question is about. */
   keyType: string | null;
-  /** What the user typed for this attempt. It outlives the trust question. */
+  /** What the user typed for the target, and the revision it was accepted at. */
   typed: TypedSecret | null;
+  typedRevision: number | null;
+  /** What the user typed for the jump host, and the identity it belongs to. */
+  jumpTyped: TypedSecret | null;
+  jumpTypedIdentity: string | null;
+  /** The current secret question's challenge and jump identity. */
+  challenge: string | null;
+  jumpPromptIdentity: string | null;
+  networkTimer: NodeJS.Timeout | null;
 };
 
 const entries = new Map<string, Entry>();
 
 export function entryOf(id: string): Entry {
-  const entry = entries.get(id) ?? { connection: { status: 'idle' }, client: null, agent: null, closing: new AbortController(), shell: null, sftp: null, keyType: null, typed: null };
+  const entry = entries.get(id) ?? {
+    connection: { status: 'idle' },
+    attempt: null,
+    client: null,
+    agent: null,
+    jumpClient: null,
+    jumpChannel: null,
+    jumpAgent: null,
+    closing: new AbortController(),
+    shell: null,
+    sftp: null,
+    keyType: null,
+    typed: null,
+    typedRevision: null,
+    jumpTyped: null,
+    jumpTypedIdentity: null,
+    challenge: null,
+    jumpPromptIdentity: null,
+    networkTimer: null,
+  };
   entries.set(id, entry);
   return entry;
 }
 
-function settle(entry: Entry, connection: Connection) {
-  // Retire the attempt before callbacks from the old client or agent can run.
-  const { client, agent } = entry;
+function settle(entry: Entry, connection: ConnectionUpdate) {
+  // Retire the attempt before callbacks from the old client or agents can run.
+  const { client, agent, jumpClient, jumpChannel, jumpAgent } = entry;
+  entry.attempt = null;
   entry.client = null;
   entry.agent = null;
+  entry.jumpClient = null;
+  entry.jumpChannel = null;
+  entry.jumpAgent = null;
   entry.sftp = null;
+  entry.challenge = null;
+  entry.jumpPromptIdentity = null;
+  if (entry.networkTimer) {
+    clearTimeout(entry.networkTimer);
+    entry.networkTimer = null;
+  }
   entry.closing.abort();
   client?.end();
   agent?.close();
-  if (connection.status !== 'trust') entry.typed = null;
-  entry.connection = connection;
+  jumpChannel?.close();
+  jumpClient?.end();
+  jumpAgent?.close();
+  if (connection.status === 'secret') {
+    if (connection.jump) {
+      entry.jumpTyped = null;
+      entry.jumpTypedIdentity = null;
+    } else {
+      entry.typed = null;
+      entry.typedRevision = null;
+    }
+  } else if (connection.status !== 'trust') {
+    entry.typed = null;
+    entry.typedRevision = null;
+    entry.jumpTyped = null;
+    entry.jumpTypedIdentity = null;
+  }
+  const next: Connection = connection.status === 'secret' ? { ...connection, challenge: randomUUID() } : connection;
+  entry.challenge = next.status === 'secret' ? next.challenge : null;
+  entry.jumpPromptIdentity = next.status === 'secret' && next.jump ? jumpIdentityOf(next.jump) : null;
+  entry.connection = next;
   announceState();
 }
 
+type JumpCredential =
+  | { auth: 'password'; password: string }
+  | { auth: 'key'; key: ParsedKey }
+  | { auth: 'agent'; agent: CancellableAgent };
+
 /** Starts connecting and answers at once. A server that is connecting or connected is left alone. */
-export function connect(id: string, typed: TypedSecret | null): void {
+export function connect(id: string, typed: TypedSecret | null, challenge: string | null = null): void {
+  const entry = entryOf(id);
+  const currentPrompt = entry.connection.status === 'secret' ? entry.connection : null;
+  if (challenge !== null && (!currentPrompt || currentPrompt.challenge !== challenge)) {
+    throw new ServiceError('STALE', 'This sign-in question has changed. Try again.');
+  }
+  if (challenge === null && typed !== null && currentPrompt) {
+    throw new ServiceError('STALE', 'This sign-in question has changed. Try again.');
+  }
+  if (entry.attempt !== null) return;
+  const server = findServer(id);
+  const prompt = currentPrompt;
+  if (typed !== null) {
+    if (prompt?.jump) {
+      const jump = readServers().find((candidate) => candidate.id === prompt.jump?.id) ?? null;
+      const promptIdentity = entry.jumpPromptIdentity ?? jumpIdentityOf(prompt.jump);
+      if (!jump || jumpIdentityOf(jump) !== promptIdentity) {
+        entry.jumpTyped = null;
+        entry.jumpTypedIdentity = null;
+        startAttempt(id);
+        return;
+      }
+      entry.jumpTyped = typed;
+      entry.jumpTypedIdentity = jumpIdentityOf(jump);
+    } else if (server.auth !== 'agent') {
+      entry.typed = typed;
+      entry.typedRevision = server.secretRevision;
+    }
+  } else if (challenge === null && prompt === null && entry.connection.status !== 'trust') {
+    entry.typed = null;
+    entry.typedRevision = null;
+    entry.jumpTyped = null;
+    entry.jumpTypedIdentity = null;
+  }
+  startAttempt(id);
+}
+
+function startAttempt(id: string) {
   const server = findServer(id);
   const entry = entryOf(id);
-  if (entry.client) return;
-  const client = new Client();
-  const usableTyped = server.auth === 'agent' ? null : typed;
-  entry.client = client;
+  if (entry.attempt !== null) return;
+  const attempt = Symbol();
+  entry.attempt = attempt;
+  entry.client = null;
   entry.agent = null;
+  entry.jumpClient = null;
+  entry.jumpChannel = null;
+  entry.jumpAgent = null;
   entry.closing = new AbortController();
   entry.shell = null;
-  entry.typed = usableTyped;
+  entry.challenge = null;
+  entry.jumpPromptIdentity = null;
   entry.connection = { status: 'connecting' };
   announceState();
-  const isCurrent = () => entry.client === client;
-  const stop = (connection: Connection) => {
-    if (isCurrent()) settle(entry, connection);
+
+  const isCurrent = () => entry.attempt === attempt;
+  const stop = (connection: ConnectionUpdate) => {
+    if (!isCurrent()) return;
+    settle(entry, connection);
   };
   const fail = (title: string, message: string) => stop({ status: 'failed', title, message });
-  const onRefused: OnRefused = (reason) => {
+  const failPair = ([title, message]: [title: string, message: string]) => fail(title, message);
+  const clearTimer = () => {
+    if (entry.networkTimer) {
+      clearTimeout(entry.networkTimer);
+      entry.networkTimer = null;
+    }
+  };
+  let phase: 'jump' | 'channel' | 'target' | 'shell' = 'target';
+  let jumpSnapshot: StoredServer | null = null;
+
+  const onTargetRefused: OnRefused = (reason) => {
+    if (!isCurrent()) return;
     if (reason === 'not allowed') fail('Could not sign in', `${server.host} does not allow signing in with a password. Choose Private key in Edit server.`);
     else if (reason === 'more asked') fail('This sign-in is not supported yet', secondStepMessage(server.host, server.auth));
     else if (server.auth === 'password') stop({ status: 'secret', isWrong: true });
     else if (server.auth === 'key') fail('Could not sign in', `${server.host} refused the key ${server.keyPath} for the user ${server.user}.`);
     else fail('Could not sign in', agentRefusedMessage(server.host, server.user));
   };
-  const drop = (error?: Error) => {
-    if (entry.connection.status === 'connected') stop({ status: 'ended', reason: 'lost', at: Date.now() });
-    else fail(...explain(error ?? new Error('The server closed the connection.'), server));
+  const onJumpRefused: OnRefused = (reason) => {
+    if (!isCurrent() || !jumpSnapshot) return;
+    const jump = jumpSnapshot;
+    if (reason === 'not allowed') failPair(jumpNotAllowed(jump));
+    else if (reason === 'more asked') failPair(jumpSecondStep(jump));
+    else if (jump.auth === 'password') stop({ status: 'secret', isWrong: true, jump: jumpInfoOf(jump) });
+    else if (jump.auth === 'key') failPair(jumpKeyRefused(jump));
+    else failPair(jumpAgentRefused(jump));
   };
-
-  client.on('error', drop);
-  client.on('close', () => drop());
-  client.on('ready', async () => {
-    // Without this the system holds a single key press back for about 40 ms.
-    client.setNoDelay(true);
-    try {
-      const shell = await openShell(client, server.folder, (changed) => announceOutput(id, endOf(changed)));
-      if (!isCurrent()) return;
-      let hasExited = false;
-      shell.channel.on('exit', () => {
-        hasExited = true;
-      });
-      shell.channel.on('close', () => stop({ status: 'ended', reason: hasExited ? 'exit' : 'lost', at: Date.now() }));
-      entry.shell = shell;
-      entry.typed = null;
-      entry.connection = { status: 'connected' };
-      announceState();
-    } catch (error) {
-      fail('Could not open a terminal', `${server.host} did not start a terminal for the user ${server.user}. ${messageOf(error)}`);
+  const jumpGone = (error?: Error & { code?: string; level?: string }, isMismatch = false) => {
+    if (!isCurrent() || !jumpSnapshot) return;
+    if (entry.connection.status === 'connected') {
+      stop({ status: 'ended', reason: 'lost', at: Date.now() });
       return;
     }
-    if (usableTyped) await keepTyped(server, usableTyped).catch(() => warn(NOT_SAVED));
-  });
+    if (isMismatch) {
+      failPair(jumpChangedFingerprint(jumpSnapshot));
+      return;
+    }
+    if (phase === 'shell') {
+      failPair(jumpClosedBeforeTerminal(jumpSnapshot));
+      return;
+    }
+    if (error?.level === 'agent') {
+      failPair(jumpAgentFailure(jumpSnapshot));
+      return;
+    }
+    if (error) failPair(jumpUnreachable(error, jumpSnapshot));
+    else failPair(jumpClosed(jumpSnapshot));
+  };
+  const targetGone = (error?: Error & { code?: string; level?: string }) => {
+    if (!isCurrent()) return;
+    if (entry.connection.status === 'connected') {
+      stop({ status: 'ended', reason: 'lost', at: Date.now() });
+      return;
+    }
+    if (phase === 'shell') {
+      fail('Could not open a terminal', `${server.host} did not start a terminal for the user ${server.user}. ${messageOf(error ?? new Error('The server closed the connection.'))}`);
+      return;
+    }
+    failPair(explain(error ?? new Error('The server closed the connection.'), server));
+  };
+  const failTimeout = () => {
+    if (!isCurrent()) return;
+    if (phase === 'shell') {
+      fail('Could not open a terminal', `${server.host} did not start a terminal in time.`);
+    } else if ((phase === 'jump' || phase === 'channel') && jumpSnapshot) {
+      failPair(jumpTimedOut(jumpSnapshot));
+    } else {
+      fail('Could not reach the server', `${server.host} did not answer on port ${server.port}. Check the address, your network and any VPN.`);
+    }
+  };
 
   void (async () => {
-    const getSecret = async () => usableTyped?.value ?? (server.hasSecret ? await readSecret(id) : null);
-    let authHandler: AuthHandlerMiddleware;
-    if (server.auth === 'agent') {
-      const socketPath = agentSocketPath();
-      if (!socketPath) return fail('Could not use the SSH agent', AGENT_UNAVAILABLE_MESSAGE);
-      const isReachable = await canReachAgent(socketPath);
-      if (!isCurrent()) return;
-      if (!isReachable) return fail('Could not use the SSH agent', AGENT_UNAVAILABLE_MESSAGE);
-      const agent = new CancellableAgent(socketPath);
-      entry.agent = agent;
-      authHandler = signInWithAgent(server.user, agent, onRefused);
-    } else if (server.auth === 'password') {
-      const password = await getSecret();
-      if (password === null) return stop({ status: 'secret', isWrong: false });
-      authHandler = signInWithPassword(server.user, password, onRefused);
-    } else {
-      const content = await readFile(expandHome(server.keyPath)).catch(() => null);
-      if (!content) return fail('Could not read the key', `There is no readable key at ${server.keyPath}. Choose another one in Edit server.`);
-      const passphrase = needsPassphrase(content) ? await getSecret() : undefined;
-      if (passphrase === null) return stop({ status: 'secret', isWrong: false });
-      const key = utils.parseKey(content, passphrase);
-      if (key instanceof Error && passphrase !== undefined) return stop({ status: 'secret', isWrong: true });
-      if (key instanceof Error || !key.isPrivateKey()) return fail('Could not read the key', `${server.keyPath} cannot be used. Choose a private key in Edit server.`);
-      authHandler = signInWithKey(server.user, key, onRefused);
-    }
-    if (!isCurrent()) return;
-    client.connect({
-      host: server.host,
-      port: server.port,
-      username: server.user,
-      authHandler,
-      readyTimeout: 20_000,
-      keepaliveInterval: 15_000,
-      keepaliveCountMax: 3,
-      algorithms: { serverHostKey: hostKeyOrder(server.trust?.type) },
-      hostVerifier: (key: Buffer) => {
-        const fingerprint = `SHA256:${createHash('sha256').update(key).digest('base64').replace(/=+$/, '')}`;
-        if (server.trust?.fingerprint === fingerprint) return true;
-        // Refused for now, before anything secret is sent. Trusting it connects again.
-        if (isCurrent()) {
-          entry.keyType = key.subarray(4, 4 + key.readUInt32BE(0)).toString('latin1');
-          stop({ status: 'trust', fingerprint, trusted: server.trust && { fingerprint: server.trust.fingerprint, at: server.trust.at } });
+    let jump: StoredServer | null = null;
+    let jumpCredential: JumpCredential | null = null;
+    let targetAuthHandler: AuthHandlerMiddleware | null = null;
+    for (;;) {
+      jump = null;
+      jumpCredential = null;
+      if (server.jumpId !== null) {
+        for (;;) {
+          let read;
+          try {
+            read = await readJumpRecord(server.jumpId, {
+              signal: entry.closing.signal,
+              secretTimeoutMs: 3000,
+              typedIdentity: entry.jumpTyped && entry.jumpTypedIdentity ? entry.jumpTypedIdentity : null,
+            });
+          } catch (error) {
+            if (!isCurrent()) return;
+            return fail('Could not use the jump host', `The jump host could not be read. ${messageOf(error)}`);
+          }
+          if (!isCurrent()) return;
+          const found = read.jump;
+          if (!found) return failPair(jumpMissing());
+          if (found.id === server.id || found.jumpId !== null) return failPair(jumpUnavailable(found));
+          if (found.trust === null) return failPair(jumpNotTrusted(found));
+          const usedAsJump = readServers().some((candidate) => candidate.id !== server.id && candidate.jumpId === server.id);
+          if (usedAsJump) return fail('Could not use the jump host', 'This server is used as a jump host, so it cannot use another jump host.');
+          const latest = readServers().find((candidate) => candidate.id === server.jumpId) ?? null;
+          if (!latest || jumpIdentityOf(latest) !== jumpIdentityOf(found)) continue;
+          jump = found;
+          jumpSnapshot = found;
+          const identity = jumpIdentityOf(found);
+          if (entry.jumpTyped && entry.jumpTypedIdentity !== identity) {
+            entry.jumpTyped = null;
+            entry.jumpTypedIdentity = null;
+          }
+          if (found.auth === 'password') {
+            const password = entry.jumpTyped?.value ?? read.secret;
+            if (password === null) {
+              return stop({ status: 'secret', isWrong: false, jump: jumpInfoOf(found) });
+            }
+            jumpCredential = { auth: 'password', password };
+          } else if (found.auth === 'key') {
+            const content = await readFile(expandHome(found.keyPath)).catch(() => null);
+            if (!isCurrent()) return;
+            if (!content) return failPair(jumpKeyMissing(found));
+            let key: ParsedKey | Error;
+            if (needsPassphrase(content)) {
+              const passphrase = entry.jumpTyped?.value ?? read.secret;
+              if (passphrase === null) {
+                return stop({ status: 'secret', isWrong: false, jump: jumpInfoOf(found) });
+              }
+              key = utils.parseKey(content, passphrase);
+              if (key instanceof Error || !key.isPrivateKey()) {
+                return stop({ status: 'secret', isWrong: true, jump: jumpInfoOf(found) });
+              }
+            } else {
+              key = utils.parseKey(content);
+              if (key instanceof Error || !key.isPrivateKey()) return failPair(jumpKeyUnusable(found));
+            }
+            jumpCredential = { auth: 'key', key };
+          } else {
+            const socketPath = agentSocketPath();
+            if (!socketPath) return failPair(jumpAgentUnavailable(found));
+            const isReachable = await canReachAgent(socketPath);
+            if (!isCurrent()) return;
+            if (!isReachable) return failPair(jumpAgentUnavailable(found));
+            const agent = new CancellableAgent(socketPath);
+            entry.jumpAgent = agent;
+            jumpCredential = { auth: 'agent', agent };
+          }
+          const stillCurrent = readServers().find((candidate) => candidate.id === server.jumpId) ?? null;
+          if (!stillCurrent || jumpIdentityOf(stillCurrent) !== identity) {
+            if (jumpCredential.auth === 'agent') {
+              entry.jumpAgent = null;
+              jumpCredential.agent.close();
+            }
+            jump = null;
+            jumpCredential = null;
+            continue;
+          }
+          break;
         }
-        return false;
-      },
-    });
+      }
+
+      let targetAgent: CancellableAgent | null = null;
+      if (server.auth === 'agent') {
+        const socketPath = agentSocketPath();
+        if (!socketPath) return fail('Could not use the SSH agent', AGENT_UNAVAILABLE_MESSAGE);
+        const isReachable = await canReachAgent(socketPath);
+        if (!isCurrent()) return;
+        if (!isReachable) return fail('Could not use the SSH agent', AGENT_UNAVAILABLE_MESSAGE);
+        const agent = new CancellableAgent(socketPath);
+        entry.agent = agent;
+        targetAgent = agent;
+        targetAuthHandler = signInWithAgent(server.user, agent, onTargetRefused);
+      } else {
+        const getSecret = async () => entry.typed?.value ?? (server.hasSecret ? await readSecret(id) : null);
+        if (server.auth === 'password') {
+          const password = await getSecret();
+          if (!isCurrent()) return;
+          if (password === null) return stop({ status: 'secret', isWrong: false });
+          targetAuthHandler = signInWithPassword(server.user, password, onTargetRefused);
+        } else {
+          const content = await readFile(expandHome(server.keyPath)).catch(() => null);
+          if (!isCurrent()) return;
+          if (!content) return fail('Could not read the key', `There is no readable key at ${server.keyPath}. Choose another one in Edit server.`);
+          const passphrase = needsPassphrase(content) ? await getSecret() : undefined;
+          if (!isCurrent()) return;
+          if (passphrase === null) return stop({ status: 'secret', isWrong: false });
+          const key = utils.parseKey(content, passphrase);
+          if (key instanceof Error && passphrase !== undefined) return stop({ status: 'secret', isWrong: true });
+          if (key instanceof Error || !key.isPrivateKey()) return fail('Could not read the key', `${server.keyPath} cannot be used. Choose a private key in Edit server.`);
+          targetAuthHandler = signInWithKey(server.user, key, onTargetRefused);
+        }
+      }
+      if (!isCurrent()) return;
+      if (server.jumpId !== null) {
+        const latest = readServers().find((candidate) => candidate.id === server.jumpId) ?? null;
+        if (!latest || !jump || jumpIdentityOf(latest) !== jumpIdentityOf(jump)) {
+          if (jumpCredential?.auth === 'agent') {
+            entry.jumpAgent = null;
+            jumpCredential.agent.close();
+          }
+          if (targetAgent) {
+            entry.agent = null;
+            targetAgent.close();
+          }
+          continue;
+        }
+      }
+      break;
+    }
+    if (!targetAuthHandler) return;
+    const resolvedTargetAuthHandler = targetAuthHandler;
+
+    const deadline = Date.now() + NETWORK_TIMEOUT;
+    const remaining = () => Math.max(1, deadline - Date.now());
+    entry.networkTimer = setTimeout(failTimeout, NETWORK_TIMEOUT);
+
+    const attachTarget = (client: Client, channel?: ClientChannel) => {
+      entry.client = client;
+      client.on('error', (error) => targetGone(error));
+      client.on('close', () => targetGone());
+      client.on('ready', async () => {
+        if (!isCurrent() || entry.client !== client) return;
+        client.setNoDelay(true);
+        phase = 'shell';
+        try {
+          const shell = await openShell(client, server.folder, (changed) => announceOutput(id, endOf(changed)), entry.closing.signal);
+          if (!isCurrent()) return;
+          let hasExited = false;
+          shell.channel.on('exit', () => {
+            hasExited = true;
+          });
+          shell.channel.on('close', () => {
+            if (!isCurrent()) return;
+            stop({ status: 'ended', reason: hasExited ? 'exit' : 'lost', at: Date.now() });
+          });
+          entry.shell = shell;
+          clearTimer();
+          const savedTyped = entry.typed;
+          const savedRevision = entry.typedRevision;
+          entry.typed = null;
+          entry.typedRevision = null;
+          entry.jumpTyped = null;
+          entry.jumpTypedIdentity = null;
+          entry.connection = { status: 'connected' };
+          announceState();
+          if (savedTyped && savedRevision !== null) await keepTyped(server, savedTyped, savedRevision).catch(() => warn(NOT_SAVED));
+        } catch (error) {
+          if (!isCurrent()) return;
+          fail('Could not open a terminal', `${server.host} did not start a terminal for the user ${server.user}. ${messageOf(error)}`);
+        }
+      });
+      const options = {
+        host: server.host,
+        port: server.port,
+        username: server.user,
+        authHandler: resolvedTargetAuthHandler,
+        readyTimeout: remaining(),
+        keepaliveInterval: 15_000,
+        keepaliveCountMax: 3,
+        algorithms: { serverHostKey: hostKeyOrder(server.trust?.type) },
+        hostVerifier: (key: Buffer) => {
+          const fingerprint = `SHA256:${createHash('sha256').update(key).digest('base64').replace(/=+$/, '')}`;
+          if (server.trust?.fingerprint === fingerprint) return true;
+          if (isCurrent()) {
+            entry.keyType = key.subarray(4, 4 + key.readUInt32BE(0)).toString('latin1');
+            stop({ status: 'trust', fingerprint, trusted: server.trust && { fingerprint: server.trust.fingerprint, at: server.trust.at } });
+          }
+          return false;
+        },
+        ...(channel ? { sock: channel } : {}),
+      };
+      client.connect(options);
+    };
+
+    if (jump && jumpCredential) {
+      const jumpClient = new Client();
+      entry.jumpClient = jumpClient;
+      phase = 'jump';
+      let isJumpMismatch = false;
+      const jumpHandler =
+        jumpCredential.auth === 'password'
+          ? signInWithPassword(jump.user, jumpCredential.password, onJumpRefused)
+          : jumpCredential.auth === 'key'
+            ? signInWithKey(jump.user, jumpCredential.key, onJumpRefused)
+            : signInWithAgent(jump.user, jumpCredential.agent, onJumpRefused);
+      jumpClient.on('error', (error) => jumpGone(error, isJumpMismatch));
+      jumpClient.on('close', () => jumpGone(undefined, isJumpMismatch));
+      jumpClient.on('ready', () => {
+        if (!isCurrent() || entry.jumpClient !== jumpClient) return;
+        jumpClient.setNoDelay(true);
+        phase = 'channel';
+        jumpClient.forwardOut('127.0.0.1', 0, server.host, server.port, (error, channel) => {
+          if (!isCurrent()) {
+            channel?.close();
+            return;
+          }
+          if (error) {
+            jumpGone(error);
+            return;
+          }
+          entry.jumpChannel = channel;
+          channel.on('error', (channelError: Error) => jumpGone(channelError));
+          channel.on('close', () => jumpGone());
+          phase = 'target';
+          const client = new Client();
+          attachTarget(client, channel);
+        });
+      });
+      jumpClient.connect({
+        host: jump.host,
+        port: jump.port,
+        username: jump.user,
+        authHandler: jumpHandler,
+        readyTimeout: remaining(),
+        keepaliveInterval: 15_000,
+        keepaliveCountMax: 3,
+        algorithms: { serverHostKey: hostKeyOrder(jump.trust?.type) },
+        hostVerifier: (key: Buffer) => {
+          const fingerprint = `SHA256:${createHash('sha256').update(key).digest('base64').replace(/=+$/, '')}`;
+          if (jump?.trust?.fingerprint === fingerprint) return true;
+          isJumpMismatch = true;
+          return false;
+        },
+      });
+      return;
+    }
+
+    phase = 'target';
+    const client = new Client();
+    attachTarget(client);
   })().catch((error) => fail(...explain(error, server)));
 }
 
 /** Saves what the server accepted, or forgets the old one when Save was unticked. */
-async function keepTyped(server: StoredServer, { value, isSaved }: TypedSecret): Promise<void> {
-  const { id, name } = server;
-  if (!isSaved && !server.hasSecret) return;
-  const isDone = isSaved ? await storeSecret(id, name, value) : await clearSecret(id);
-  if (!isDone) warn(isSaved ? NOT_SAVED : NOT_DELETED);
-  // The keyring can take seconds, and the server may be edited or removed meanwhile.
-  const now = readServers().find((candidate) => candidate.id === id);
-  if (!now || !isSameTarget(now, server)) {
-    if (!now?.hasSecret) await clearSecret(id);
-    return;
+async function keepTyped(server: StoredServer, typed: TypedSecret, revision: number): Promise<void> {
+  let warning: string | null = null;
+  const release = await acquireServerChange();
+  try {
+    const now = readServers().find((candidate) => candidate.id === server.id);
+    if (!now || !isSameTarget(now, server) || now.secretRevision !== revision) return;
+    const { value, isSaved } = typed;
+    let isDone = true;
+    if (isSaved) {
+      isDone = await storeSecret(now.id, now.name, value);
+      if (!isDone) {
+        warning = NOT_SAVED;
+        await clearSecret(now.id);
+      }
+    } else if (now.hasSecret) {
+      isDone = await clearSecret(now.id);
+      if (!isDone) warning = NOT_DELETED;
+    }
+    const hasSecret = isSaved && isDone;
+    await changeServers((servers) => servers.map((candidate) => (candidate.id === now.id ? { ...candidate, hasSecret, secretRevision: now.secretRevision + 1 } : candidate)));
+    announceState();
+  } finally {
+    release();
   }
-  await changeServers((servers) => servers.map((candidate) => (candidate.id === id ? { ...candidate, hasSecret: isSaved && isDone } : candidate)));
-  announceState();
+  if (warning) warn(warning);
 }
 
 /** Ends the attempt. `more asked` when the server wants something other than the key or password. */
@@ -237,14 +625,20 @@ export function hostKeyOrder(trusted: string | undefined): ServerHostKeyAlgorith
 
 export async function trust(id: string, fingerprint: string): Promise<void> {
   const entry = entryOf(id);
-  const { connection, keyType, typed } = entry;
+  const { connection, keyType } = entry;
   if (connection.status !== 'trust' || connection.fingerprint !== fingerprint || !keyType) {
     throw new ServiceError('STALE', 'This question is no longer open. Connect again.');
   }
+  const release = tryServerChange();
+  if (!release) throw new ServiceError('BUSY', 'Another server change is in progress. Try again.');
   // Closed before the first wait, so a second answer finds no question.
   entry.connection = { status: 'idle' };
-  await changeServers((servers) => servers.map((server) => (server.id === id ? { ...server, trust: { type: keyType, fingerprint, at: Date.now() } } : server)));
-  connect(id, typed);
+  try {
+    await changeServers((servers) => servers.map((server) => (server.id === id ? { ...server, trust: { type: keyType, fingerprint, at: Date.now() } } : server)));
+  } finally {
+    release();
+  }
+  startAttempt(id);
 }
 
 /** Also cancels an attempt or a question, or clears what is left of the last session. */
