@@ -1,5 +1,5 @@
 import { moveListSelection, navigationKey } from '@openchamber/sdk/ui';
-import { RiArrowUpLine, RiDownload2Line, RiErrorWarningLine, RiFileLine, RiFolderAddLine, RiFolderLine, RiFolderOpenLine, RiMoreFill, RiRefreshLine } from '@remixicon/react';
+import { RiArrowUpLine, RiDownload2Line, RiErrorWarningLine, RiFileAddLine, RiFileLine, RiFolderAddLine, RiFolderLine, RiFolderOpenLine, RiMoreFill, RiRefreshLine } from '@remixicon/react';
 import { useEffect, useLayoutEffect, useRef, useState, type DragEvent } from 'react';
 import type { FileEntry, ListAnswer, Transfer, UploadCheckAnswer } from '../contract.ts';
 import { below, ContextMenu, type MenuAt } from './ContextMenu.tsx';
@@ -55,8 +55,8 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
   const [saving, setSaving] = useState<{ path: string; name: string }>();
   /** An upload that waits for the user to agree to replace these names. */
   const [asking, setAsking] = useState<{ folder: string; files: File[]; taken: UploadCheckAnswer['taken'] }>();
-  /** The folder to name anew, or to add a folder to when there is no entry. */
-  const [naming, setNaming] = useState<{ folder: string; entry?: FileEntry }>();
+  /** The folder to name anew, or to add a file or folder to when there is no entry. */
+  const [naming, setNaming] = useState<{ folder: string; entry?: FileEntry; newKind?: 'file' | 'folder' }>();
   const [deleting, setDeleting] = useState<{ folder: string; entry: FileEntry; index: number }>();
   const [isDropping, setIsDropping] = useState(false);
   const view = useRef<HTMLDivElement>(null);
@@ -185,10 +185,10 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
 
   const save = ({ name }: FileEntry, folder: string) => setSaving({ path: joinPath(folder, name), name });
 
-  const askName = (entry?: FileEntry) => {
+  const askName = (entry?: FileEntry, newKind: 'file' | 'folder' = 'folder') => {
     if (!list) return;
     if (changeRefusal) return void host.toast({ kind: 'error', message: changeRefusal });
-    setNaming({ folder: list.path, entry });
+    setNaming({ folder: list.path, entry, newKind });
   };
 
   const askDelete = (entry: FileEntry, index: number) => {
@@ -197,9 +197,10 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
     setDeleting({ folder: list.path, entry, index });
   };
 
-  const submitName = async ({ folder, entry }: { folder: string; entry?: FileEntry }, name: string) => {
+  const submitName = async ({ folder, entry, newKind }: { folder: string; entry?: FileEntry; newKind?: 'file' | 'folder' }, name: string) => {
     try {
       if (entry) await post(host, '/files/rename', { id: serverId, folder, name: entry.name, newName: name });
+      else if (newKind === 'file') await post(host, '/files/file', { id: serverId, folder, name });
       else await post(host, '/files/folder', { id: serverId, folder, name });
       wanted.current = { folder, name, isGone: false, index: 0 };
     } finally {
@@ -259,6 +260,15 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
           />
           <IconButton testId="files-refresh-button" label="Refresh" onClick={() => void load(current)}>
             <RiRefreshLine className={isLoading ? 'spinning' : undefined} />
+          </IconButton>
+          <IconButton
+            testId="files-new-file-button"
+            label="New file"
+            title={changeRefusal ?? (!list || failed ? 'Open a folder first.' : undefined)}
+            disabled={changeRefusal !== undefined || !list || failed !== undefined}
+            onClick={() => askName(undefined, 'file')}
+          >
+            <RiFileAddLine />
           </IconButton>
           <IconButton
             testId="files-new-folder-button"
@@ -381,13 +391,13 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
       {saving ? <SaveDialog host={host} serverId={serverId} path={saving.path} name={saving.name} directory={directory} onClose={() => setSaving(undefined)} /> : null}
       {naming ? (
         <NameDialog
-          testId={naming.entry ? 'files-rename' : 'files-new-folder'}
-          title={naming.entry ? `Rename ${naming.entry.name}` : 'New folder'}
+          testId={naming.entry ? 'files-rename' : naming.newKind === 'file' ? 'files-new-file' : 'files-new-folder'}
+          title={naming.entry ? `Rename ${naming.entry.name}` : naming.newKind === 'file' ? 'New file' : 'New folder'}
           body={`In ${naming.folder} on ${serverName}.`}
           label={naming.entry ? 'New name' : 'Name'}
           confirmLabel={naming.entry ? 'Rename' : 'Create'}
           name={naming.entry?.name ?? ''}
-          isFolder={naming.entry?.kind !== 'file'}
+          isFolder={naming.entry ? naming.entry.kind !== 'file' : naming.newKind !== 'file'}
           onSubmit={(name) => submitName(naming, name)}
           onLateFailure={(message) => void host.toast({ kind: 'error', message })}
           onClose={() => setNaming(undefined)}

@@ -24765,7 +24765,7 @@ var filesRequest = object({ id, path: string2() });
 var fileName = string2().refine((name) => !["", ".", ".."].includes(name) && !/[/\0]/.test(name), "A name cannot be empty, . or .., or hold /.");
 var item = { id, folder: string2().startsWith("/"), name: fileName };
 var renameRequest = object({ ...item, newName: fileName });
-var folderRequest = object(item);
+var nameRequest = object(item);
 var deleteRequest = object({ ...item, kind: _enum(["file", "folder", "link", "other"]) });
 var uploadCheckRequest = object({ id, folder: string2().min(1), names: array(fileName) });
 var uploadRequest = object({
@@ -25638,6 +25638,19 @@ async function createFolder({ id, folder, name }) {
         await requireFree(sftp, path);
       throw error;
     });
+  });
+}
+async function createFile({ id, folder, name }) {
+  requireExact(folder);
+  const path = posix.join(folder, name);
+  await withSftp(findServer(id), { verb: "add a file in", noun: "folder", path: folder }, async (sftp) => {
+    await requireSameFolder(sftp, folder);
+    const handle = await ask((done) => sftp.open(path, "wx", done)).catch(async (error) => {
+      if (statusOf(error) === 4)
+        await requireFree(sftp, path);
+      throw error;
+    });
+    sftp.close(handle, () => {});
   });
 }
 function ask(start) {
@@ -26643,9 +26656,14 @@ var routes = new Map([
     return renameItem(request);
   }],
   ["/files/folder", (body) => {
-    const request = folderRequest.parse(body);
+    const request = nameRequest.parse(body);
     requireNoDelete(request.id);
     return createFolder(request);
+  }],
+  ["/files/file", (body) => {
+    const request = nameRequest.parse(body);
+    requireNoDelete(request.id);
+    return createFile(request);
   }],
   ["/files/delete", (body) => startDelete(deleteRequest.parse(body))],
   ["/upload/check", (body) => checkUpload(uploadCheckRequest.parse(body))],
@@ -26692,7 +26710,7 @@ function failure2(route, error) {
     const fields = Object.fromEntries(error.issues.toReversed().map((issue) => [String(issue.path[0]), issue.message]));
     return { status: 400, body: { error: { code: "BAD_FIELD", message: "Some fields need a change.", fields } } };
   }
-  if (error instanceof ZodError && (route === "/files/rename" || route === "/files/folder")) {
+  if (error instanceof ZodError && (route === "/files/rename" || route === "/files/folder" || route === "/files/file")) {
     return { status: 400, body: { error: { code: "BAD_FIELD", message: error.issues[0]?.message ?? error.message } } };
   }
   if (error instanceof ZodError || error instanceof SyntaxError) {

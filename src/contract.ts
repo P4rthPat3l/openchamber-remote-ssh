@@ -54,7 +54,8 @@ const fileName = z.string().refine((name) => !['', '.', '..'].includes(name) && 
 /** One item of one folder, so that nothing else can be meant, such as the folder itself or one above it. */
 const item = { id, folder: z.string().startsWith('/'), name: fileName };
 export const renameRequest = z.object({ ...item, newName: fileName });
-export const folderRequest = z.object(item);
+/** Creates a folder or an empty file inside a listed folder. */
+export const nameRequest = z.object(item);
 /** `kind` is what the user confirmed. A link is a `link`, whatever it points to. */
 export const deleteRequest = z.object({ ...item, kind: z.enum(['file', 'folder', 'link', 'other']) });
 export const uploadCheckRequest = z.object({ id, folder: z.string().min(1), names: z.array(fileName) });
@@ -90,7 +91,7 @@ export type ProbeAnswer =
   | { status: 'failed'; title: string; message: string };
 export type FilesRequest = z.infer<typeof filesRequest>;
 export type RenameRequest = z.infer<typeof renameRequest>;
-export type FolderRequest = z.infer<typeof folderRequest>;
+export type NameRequest = z.infer<typeof nameRequest>;
 export type DeleteRequest = z.infer<typeof deleteRequest>;
 export type UploadCheckRequest = z.infer<typeof uploadCheckRequest>;
 export type UploadRequest = z.infer<typeof uploadRequest>;

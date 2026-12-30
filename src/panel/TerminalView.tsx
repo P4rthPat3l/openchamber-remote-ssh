@@ -1,8 +1,11 @@
 import type { HostThemeTokens } from '@openchamber/sdk';
+import { SearchAddon, type ISearchOptions } from '@xterm/addon-search';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal, type ITheme } from '@xterm/xterm';
-import { useEffect, useRef } from 'react';
+import { RiArrowDownSLine, RiArrowUpSLine, RiCloseLine } from '@remixicon/react';
+import { useEffect, useRef, useState } from 'react';
 import type { ChangedEvent, ReadAnswer } from '../contract.ts';
+import { IconButton } from './kit.tsx';
 import { copy, messageOf, post, randomId, ServiceFailure, type Host } from './service.ts';
 
 /** Tells this window from others that show the same terminal. */
@@ -46,6 +49,24 @@ const toTheme = (tokens: HostThemeTokens): ITheme => ({
   brightWhite: tokens.foreground,
 });
 
+const searchOptions = (theme: HostThemeTokens, incremental = false): ISearchOptions => ({
+  incremental,
+  decorations: {
+    // The selection colour is translucent in the host themes, so the text keeps its contrast.
+    matchBackground: theme.selection,
+    matchOverviewRuler: theme.warning,
+    activeMatchBackground: theme.selection,
+    activeMatchBorder: theme.primary,
+    activeMatchColorOverviewRuler: theme.primary,
+  },
+});
+
+function resultText(query: string, results?: { resultIndex: number; resultCount: number }): string {
+  if (!query || !results) return '';
+  if (results.resultCount === 0) return 'No matches';
+  return results.resultIndex >= 0 ? `${results.resultIndex + 1} of ${results.resultCount}` : `${results.resultCount} matches`;
+}
+
 type Props = {
   host: Host;
   serverId: string;
@@ -62,9 +83,16 @@ export function TerminalView(props: Props) {
   const { host, serverId, theme } = props;
   const shellId = props.shell.id;
   const box = useRef<HTMLDivElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
   const latest = useRef(props);
   latest.current = props;
   const terminal = useRef<{ xterm: Terminal; readUpTo: (end: number) => void }>(null);
+  const search = useRef<SearchAddon>(null);
+  const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const isSearchOpenRef = useRef(false);
+  isSearchOpenRef.current = isSearchOpen;
+  const [query, setQuery] = useState('');
+  const [results, setResults] = useState<{ resultIndex: number; resultCount: number }>();
 
   useEffect(() => {
     if (!box.current) return;
@@ -78,9 +106,14 @@ export function TerminalView(props: Props) {
       overviewRuler: { width: 8 },
       // The host's theme can be light, and programs choose their colours for a dark one.
       minimumContrastRatio: 4.5,
+      // Search highlights its matches with decorations, which xterm still marks as proposed.
+      allowProposedApi: true,
     });
     const fit = new FitAddon();
     xterm.loadAddon(fit);
+    const searchAddon = new SearchAddon();
+    xterm.loadAddon(searchAddon);
+    const stopSearch = searchAddon.onDidChangeResults((answer) => setResults({ resultIndex: answer.resultIndex, resultCount: answer.resultCount }));
     xterm.open(box.current);
     fit.fit();
     xterm.textarea?.setAttribute('data-testid', 'terminal-input');
@@ -173,6 +206,16 @@ export function TerminalView(props: Props) {
 
     xterm.attachCustomKeyEventHandler((event) => {
       const isShortcut = event.ctrlKey && event.shiftKey;
+      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.code === 'KeyF') {
+        event.preventDefault();
+        if (event.type === 'keydown') {
+          if (isSearchOpenRef.current) {
+            searchInput.current?.focus();
+            searchInput.current?.select();
+          } else setIsSearchOpen(true);
+        }
+        return false;
+      }
       if (isShortcut && event.code === 'ArrowUp') {
         if (event.type === 'keydown') latest.current.onLeave();
         event.preventDefault();
@@ -188,11 +231,14 @@ export function TerminalView(props: Props) {
     });
 
     terminal.current = { xterm, readUpTo };
+    search.current = searchAddon;
     // A panel that loads by itself leaves the cursor where it is, such as in the chat.
     if (document.hasFocus()) xterm.focus();
     return () => {
       isDisposed = true;
       terminal.current = null;
+      search.current = null;
+      stopSearch.dispose();
       clearTimeout(settling);
       resizing.disconnect();
       stopEvents();
@@ -210,7 +256,87 @@ export function TerminalView(props: Props) {
     terminal.current.xterm.options.fontFamily = theme.mono;
   }, [theme]);
 
-  return <div className="terminal-box" ref={box} data-testid="terminal" />;
+  useEffect(() => {
+    if (!isSearchOpen) return;
+    searchInput.current?.focus();
+    searchInput.current?.select();
+  }, [isSearchOpen]);
+
+  useEffect(() => {
+    if (!isSearchOpen) return;
+    const current = terminal.current;
+    const searchAddon = search.current;
+    if (!current || !searchAddon) return;
+    if (!query) {
+      searchAddon.clearDecorations();
+      current.xterm.clearSelection();
+      setResults(undefined);
+      return;
+    }
+    searchAddon.findNext(query, searchOptions(latest.current.theme, true));
+  }, [isSearchOpen, query]);
+
+  const step = (direction: 'next' | 'previous') => {
+    const searchAddon = search.current;
+    if (!searchAddon || !query) return;
+    const options = searchOptions(latest.current.theme);
+    if (direction === 'next') searchAddon.findNext(query, options);
+    else searchAddon.findPrevious(query, options);
+    searchInput.current?.focus();
+  };
+
+  const closeSearch = () => {
+    search.current?.clearDecorations();
+    terminal.current?.xterm.clearSelection();
+    setResults(undefined);
+    setIsSearchOpen(false);
+    terminal.current?.xterm.focus();
+  };
+
+  return (
+    <div className="terminal-panel">
+      <div className="terminal-box" ref={box} data-testid="terminal" />
+      {isSearchOpen ? (
+        <div className="terminal-search" role="search" data-testid="terminal-search">
+          <input
+            ref={searchInput}
+            className="oc-sdk oc-sdk-input"
+            data-testid="terminal-search-input"
+            aria-label="Search terminal"
+            spellCheck={false}
+            autoCapitalize="off"
+            autoComplete="off"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.code === 'KeyF') {
+                event.preventDefault();
+                event.currentTarget.select();
+              } else if (event.key === 'Enter') {
+                event.preventDefault();
+                step(event.shiftKey ? 'previous' : 'next');
+              } else if (event.key === 'Escape') {
+                event.preventDefault();
+                closeSearch();
+              }
+            }}
+          />
+          <span className="terminal-search-count muted" data-testid="terminal-search-count" aria-live="polite">
+            {resultText(query, results)}
+          </span>
+          <IconButton testId="terminal-search-previous-button" label="Previous match" onClick={() => step('previous')}>
+            <RiArrowUpSLine />
+          </IconButton>
+          <IconButton testId="terminal-search-next-button" label="Next match" onClick={() => step('next')}>
+            <RiArrowDownSLine />
+          </IconButton>
+          <IconButton testId="terminal-search-close-button" label="Close search" onClick={closeSearch}>
+            <RiCloseLine />
+          </IconButton>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 function copySelection(host: Host, xterm: Terminal) {

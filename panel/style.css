@@ -651,12 +651,58 @@ button.oc-sdk-btn.icon-button:disabled,
   font-size: var(--text-meta);
 }
 
+.terminal-panel {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
 /* xterm calls its own element `terminal`. */
 .terminal-box {
   flex: 1;
   min-height: 0;
   margin: calc(4rem / 14) 0 calc(8rem / 14) calc(12rem / 14);
   overflow: hidden;
+}
+
+.terminal-search {
+  position: absolute;
+  top: calc(8rem / 14);
+  right: calc(16rem / 14);
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: calc(2rem / 14);
+  width: calc(264rem / 14);
+  max-width: calc(100% - calc(24rem / 14));
+  padding: calc(4rem / 14);
+  border: 1px solid var(--edge);
+  border-radius: calc(8rem / 14);
+  background: var(--oc-elevated);
+  color: var(--oc-elevated-fg);
+  box-shadow: var(--oc-sdk-float);
+}
+
+#root .terminal-search .oc-sdk-input {
+  flex: 1;
+  min-width: 0;
+  height: calc(26rem / 14);
+  padding: 0 calc(8rem / 14);
+  font-size: var(--text-meta);
+}
+
+.terminal-search-count {
+  flex: none;
+  min-width: calc(48rem / 14);
+  font-size: var(--text-micro);
+  text-align: right;
+  white-space: nowrap;
+}
+
+#root .terminal-search .icon-button {
+  width: calc(24rem / 14);
+  height: calc(24rem / 14);
 }
 
 /* Tabs and Files */

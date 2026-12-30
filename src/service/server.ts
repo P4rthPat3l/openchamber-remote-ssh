@@ -5,11 +5,11 @@ import {
   deleteRequest,
   downloadRequest,
   filesRequest,
-  folderRequest,
   inputRequest,
   keyRequest,
   localFolderRequest,
   localRequest,
+  nameRequest,
   partQuery,
   probeCloseRequest,
   probeListRequest,
@@ -32,7 +32,7 @@ import {
 import { connect, disconnect, entryOf, forgetConnection, NOT_DELETED, NOT_SAVED, openShellOf, shellOf, trust } from './connections.ts';
 import { messageOf, ServiceError } from './errors.ts';
 import { announceState } from './events.ts';
-import { createFolder, listFolder, readRemoteFile, renameItem } from './files.ts';
+import { createFile, createFolder, listFolder, readRemoteFile, renameItem } from './files.ts';
 import { addFolder, listLocal } from './local.ts';
 import { closeProbe, listProbe, startProbe, trustFromProbe } from './probe.ts';
 import { projectOf } from './project.ts';
@@ -136,9 +136,14 @@ const routes = new Map<string, (body: unknown, query: URLSearchParams) => unknow
     return renameItem(request);
   }],
   ['/files/folder', (body) => {
-    const request = folderRequest.parse(body);
+    const request = nameRequest.parse(body);
     requireNoDelete(request.id);
     return createFolder(request);
+  }],
+  ['/files/file', (body) => {
+    const request = nameRequest.parse(body);
+    requireNoDelete(request.id);
+    return createFile(request);
   }],
   ['/files/delete', (body) => startDelete(deleteRequest.parse(body))],
   ['/upload/check', (body) => checkUpload(uploadCheckRequest.parse(body))],
@@ -186,7 +191,7 @@ function failure(route: string, error: unknown): { status: number; body: ErrorAn
     return { status: 400, body: { error: { code: 'BAD_FIELD', message: 'Some fields need a change.', fields } } };
   }
   // Shown under the name that was typed.
-  if (error instanceof ZodError && (route === '/files/rename' || route === '/files/folder')) {
+  if (error instanceof ZodError && (route === '/files/rename' || route === '/files/folder' || route === '/files/file')) {
     return { status: 400, body: { error: { code: 'BAD_FIELD', message: error.issues[0]?.message ?? error.message } } };
   }
   if (error instanceof ZodError || error instanceof SyntaxError) {

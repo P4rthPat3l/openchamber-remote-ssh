@@ -221,7 +221,7 @@ test('a file the server names too large is refused without reading it', async ()
   fake.stop();
 });
 
-const change = (route: 'rename' | 'folder' | 'delete', body: object, id = 'files') => service.post(`/files/${route}`, { id, ...body });
+const change = (route: 'rename' | 'folder' | 'file' | 'delete', body: object, id = 'files') => service.post(`/files/${route}`, { id, ...body });
 const sh = (script: string) => sshd.exec('sh', '-c', script);
 /** A folder of the user with what the script makes in it. */
 const scene = (name: string, script: string) => {
@@ -265,6 +265,7 @@ test('a new name or folder never takes the place of a file, a folder or a link',
   }
   for (const name of ['file', 'full', 'empty', 'dangling', 'link']) {
     expect((await change('folder', { folder, name })).body.error).toEqual({ code: 'EXISTS', message: `${name} already exists here. Choose another name.` });
+    expect((await change('file', { folder, name })).body.error).toEqual({ code: 'EXISTS', message: `${name} already exists here. Choose another name.` });
   }
   expect((await change('rename', { folder, name: 'file', newName: 'file' })).status).toBe(200);
   expect(snapshot(folder)).toBe(before);
@@ -288,11 +289,21 @@ test('rename and new folder take any name the server takes, and a link is rename
   expect((await names(folder)).length).toBe(ODD.length + 3);
 });
 
-test('a name that means another place is refused by rename, new folder and delete', async () => {
+test('new file makes an empty file, takes odd names and leaves what is there alone', async () => {
+  const folder = scene('newfile', 'echo kept > kept');
+  expect((await change('file', { folder, name: 'empty.txt' })).status).toBe(200);
+  expect((await list(folder)).body.entries.find(({ name }) => name === 'empty.txt')).toMatchObject({ kind: 'file', isLink: false, size: 0 });
+  expect(sh(`stat -c %s ${folder}/empty.txt`)).toBe('0');
+  for (const odd of ODD) expect((await change('file', { folder, name: odd })).status).toBe(200);
+  expect((await list(folder)).body.entries.filter(({ kind }) => kind === 'file')).toHaveLength(ODD.length + 2);
+  expect(snapshot(folder)).toContain('./kept = kept');
+});
+
+test('a name that means another place is refused by rename, new folder, new file and delete', async () => {
   const folder = scene('refused', 'echo x > a && mkdir sub');
   const before = snapshot('/srv/change/refused');
   for (const name of ['', '.', '..', '../refused', 'sub/x', '/', 'a\0b']) {
-    for (const [route, body] of [['rename', { folder, name, newName: 'b' }], ['rename', { folder, name: 'a', newName: name }], ['folder', { folder, name }], ['delete', { folder, name, kind: 'folder' }]] as const) {
+    for (const [route, body] of [['rename', { folder, name, newName: 'b' }], ['rename', { folder, name: 'a', newName: name }], ['folder', { folder, name }], ['file', { folder, name }], ['delete', { folder, name, kind: 'folder' }]] as const) {
       const answer = await change(route, body);
       expect({ route, name, status: answer.status }).toEqual({ route, name, status: 400 });
     }
@@ -304,6 +315,7 @@ test('a name that means another place is refused by rename, new folder and delet
   for (const other of ['/srv/change/alias', `${folder}/`, `${folder}/sub/..`]) {
     expect((await change('rename', { folder: other, name: 'a', newName: 'b' })).body.error?.message).toBe(`${other} changed meanwhile. Refresh the list and try again.`);
     expect((await change('folder', { folder: other, name: 'b' })).body.error?.code).toBe('FAILED');
+    expect((await change('file', { folder: other, name: 'b' })).body.error?.code).toBe('FAILED');
     expect((await remove(other, 'a', 'file')).message).toBe(`${other} changed meanwhile, so nothing was deleted.`);
   }
   expect(snapshot(folder)).toBe(before);
@@ -324,9 +336,11 @@ test('a missing item and a folder without permission say so', async () => {
   const folder = scene('denied', 'true');
   expect((await change('rename', { folder, name: 'gone', newName: 'b' })).body.error).toEqual({ code: 'NOT_FOUND', message: `There is no file or folder at ${folder}/gone.` });
   expect((await change('folder', { folder: `${folder}/gone`, name: 'b' })).body.error).toEqual({ code: 'NOT_FOUND', message: `There is no folder at ${folder}/gone.` });
+  expect((await change('file', { folder: `${folder}/gone`, name: 'b' })).body.error).toEqual({ code: 'NOT_FOUND', message: `There is no folder at ${folder}/gone.` });
   const denied = { code: 'DENIED' as const, message: 'The user deploy is not allowed to change this folder.' };
   expect((await change('rename', { folder: '/etc', name: 'hostname', newName: 'b' })).body.error).toEqual(denied);
   expect((await change('folder', { folder: '/etc', name: 'b' })).body.error).toEqual(denied);
+  expect((await change('file', { folder: '/etc', name: 'b' })).body.error).toEqual(denied);
   expect(await remove('/etc', 'hostname', 'file')).toMatchObject({ status: 'failed', message: 'The user deploy is not allowed to delete hostname.', canRetry: false });
   // Gone already is deleted.
   expect((await remove(folder, 'gone', 'file')).status).toBe('done');
@@ -379,7 +393,9 @@ test('a delete can be cancelled, is the only job, and holds back new names', asy
   const busy = { code: 'BUSY' as const, message: 'Wait until the delete ends.' };
   expect((await change('rename', { folder, name: 'tree', newName: 'b' }, 'far')).body.error).toEqual(busy);
   expect((await change('folder', { folder, name: 'b' }, 'far')).body.error).toEqual(busy);
+  expect((await change('file', { folder, name: 'b' }, 'far')).body.error).toEqual(busy);
   expect((await change('folder', { folder, name: 'b' }, 'twin')).body.error).toEqual(busy);
+  expect((await change('file', { folder, name: 'b' }, 'twin')).body.error).toEqual(busy);
   expect((await change('delete', { folder, name: 'tree', kind: 'folder' })).body.error?.code).toBe('BUSY');
   await service.post('/transfer/cancel', { id: body.transfer });
   expect((await service.post<State>('/state', { directory: null })).body.transfer).toMatchObject({ status: 'failed', message: 'Deleting tree was cancelled, so some items in tree may remain.', canRetry: false });

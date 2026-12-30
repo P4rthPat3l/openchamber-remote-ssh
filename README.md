@@ -22,8 +22,8 @@ An OpenChamber extension that adds an SSH terminal and file browser to the right
 | --- | --- |
 | Servers | Add, edit, group and remove saved servers. Hosts from `~/.ssh/config` are suggested while you type. A server can be shown in one project or in All projects. |
 | Connection test | Test the host, sign-in and key from the form, and pick a remote folder, before saving. A new host asks you to trust its fingerprint before any password is sent. |
-| Terminal | Open a full interactive shell in the server's folder. It keeps running when you leave the panel or reload the window. |
-| Files | Browse folders, read text files, rename, create folders and delete. Hidden files are listed, folders first. |
+| Terminal | Open a full interactive shell in the server's folder. It keeps running when you leave the panel or reload the window. Ctrl+F searches the scrollback. |
+| Files | Browse folders, read text files, rename, create files and folders, and delete. Hidden files are listed, folders first. |
 | Transfers | Upload files by button or drag and drop. Download asks where to save, starting in Downloads or the last folder used. |
 
 ## Use
@@ -48,6 +48,7 @@ Mistakes are checked when you press Save and shown under each field.
 - It keeps running when you go back to the server list, switch panels or reload the window. Coming back shows the last output again, up to 10,000 lines.
 - A second OpenChamber window shows the same terminal. Its size follows the window you last typed or clicked in.
 - Ctrl+Shift+C copies selected text, Ctrl+Shift+V pastes it, and Ctrl+Shift+Up moves focus to the tabs.
+- Ctrl+F, or Cmd+F on a Mac, searches the scrollback. Matches are highlighted and counted. Enter and Shift+Enter move between matches, and Escape closes the search bar and returns to the terminal.
 - When the connection drops, the screen stays readable. Reconnect starts a new session in the server's folder. Programs from the old session do not come back.
 
 ### Files
@@ -59,7 +60,7 @@ Mistakes are checked when you press Save and shown under each field.
 - Download asks where to save each time. It starts in Downloads, then at the last folder you used, and can create a new folder there.
 - A new download gets the permissions the file has on the server, so a private file stays private. You can always read and write it.
 - In the file list, the arrow keys move, Enter opens, F2 renames, Delete deletes and Shift+F10 opens the menu.
-- Rename and New folder refuse a name that is already taken.
+- New file creates an empty file in the shown folder. Rename, New file and New folder refuse a name that is already taken.
 - Delete cannot be undone, because the server has no trash. A folder is deleted with everything in it. A link is deleted without touching what it points to.
 
 ![A file row menu and a text file open in the reader](docs/images/files.png)

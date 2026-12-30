@@ -331,6 +331,27 @@ test('rename and new folder refuse a taken name under the field, and take anothe
   expect(await toasts(page)).toEqual([]);
 });
 
+test('new file makes an empty file, and refuses an empty or taken name', async ({ page }) => {
+  await openScene(page, 'newfile');
+  await page.getByTestId('files-new-file-button').click();
+  const dialog = page.getByTestId('files-new-file');
+  await expect(dialog).toContainText('New file');
+  await expect(dialog).toContainText('In /tmp/scene on newfile.');
+  const name = page.getByTestId('files-new-file-name-input');
+  await expect(name).toBeFocused();
+  await name.press('Enter');
+  await expect(page.getByTestId('files-new-file-error')).toHaveText('A name cannot be empty, . or .., or hold /.');
+  await name.fill('b.txt');
+  await press(page, 'files-new-file-confirm-button');
+  await expect(page.getByTestId('files-new-file-error')).toHaveText('b.txt already exists here. Choose another name.');
+  await name.fill('fresh.txt');
+  await name.press('Enter');
+  await expect(row(page, 'fresh.txt')).toBeFocused();
+  await expect(row(page, 'fresh.txt')).toContainText('0 B');
+  await expect(page.getByTestId('files-new-file')).toBeHidden();
+  expect(await toasts(page)).toEqual([]);
+});
+
 test('delete asks first, says what goes, and takes only what was named', async ({ page }) => {
   await openScene(page, 'gone');
   await pick(page, 'link', 'delete');
@@ -385,7 +406,7 @@ test('a running delete counts, holds the other buttons, asks before a disconnect
 
   await expect(bar(page)).toContainText('Deleting dir');
   await expect(page.getByTestId('transfer-bar-progress')).toHaveText('1,234 items deleted');
-  for (const id of ['files-new-folder-button', 'files-upload-button']) {
+  for (const id of ['files-new-file-button', 'files-new-folder-button', 'files-upload-button']) {
     await expect(page.getByTestId(id)).toBeDisabled();
     await expect(page.getByTestId(id)).toHaveAttribute('title', 'Wait until the delete ends.');
   }

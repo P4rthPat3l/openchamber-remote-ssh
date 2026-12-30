@@ -94,6 +94,31 @@ test('the terminal keeps Tab, copies with Ctrl+Shift+C, and Ctrl+Shift+Up leaves
   await expect(page.getByTestId('server-tabs-terminal')).toBeFocused();
 });
 
+test('Ctrl+F searches the scrollback, Enter moves between matches, and Escape returns to the shell', async ({ page }) => {
+  await open(page, 'search');
+  await type(page, `for i in $(seq 1 60); do echo "row $i needle-$((i%2))"; done; echo done-$((1+1))`);
+  await expect(screen(page)).toContainText('done-2');
+  await page.keyboard.press('Control+F');
+  const input = page.getByTestId('terminal-search-input');
+  await expect(input).toBeFocused();
+  const count = page.getByTestId('terminal-search-count');
+  await input.fill('needle-1');
+  await expect(count).toHaveText('1 of 30');
+  await input.press('Enter');
+  await expect(count).toHaveText('2 of 30');
+  await input.press('Shift+Enter');
+  await expect(count).toHaveText('1 of 30');
+  await input.fill('not-there');
+  await expect(count).toHaveText('No matches');
+  await input.fill('row 6 ');
+  await expect(count).toHaveText('1 of 1');
+  await input.press('Escape');
+  await expect(page.getByTestId('terminal-search')).toBeHidden();
+  await expect(page.getByTestId('terminal-input')).toBeFocused();
+  await type(page, 'echo after-$((2+2))');
+  await expect(screen(page)).toContainText('after-4');
+});
+
 test('mistakes show under their field, and without a folder only All projects can be chosen', async ({ page }) => {
   await page.goto('/');
   await press(page, 'servers-add-button');

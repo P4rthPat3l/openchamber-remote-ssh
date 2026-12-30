@@ -1,6 +1,6 @@
 import { posix } from 'node:path';
 import type { Client, FileEntryWithStats, SFTPWrapper, Stats } from 'ssh2';
-import type { FileAnswer, FileEntry, FilesRequest, FolderRequest, ListAnswer, RenameRequest, StoredServer } from '../contract.ts';
+import type { FileAnswer, FileEntry, FilesRequest, ListAnswer, NameRequest, RenameRequest, StoredServer } from '../contract.ts';
 import { entryOf } from './connections.ts';
 import { messageOf, ServiceError } from './errors.ts';
 import { findServer } from './store.ts';
@@ -135,7 +135,7 @@ export async function renameItem({ id, folder, name, newName }: RenameRequest): 
   });
 }
 
-export async function createFolder({ id, folder, name }: FolderRequest): Promise<void> {
+export async function createFolder({ id, folder, name }: NameRequest): Promise<void> {
   requireExact(folder);
   const path = posix.join(folder, name);
   await withSftp(findServer(id), { verb: 'add a folder in', noun: 'folder', path: folder }, async (sftp) => {
@@ -147,11 +147,25 @@ export async function createFolder({ id, folder, name }: FolderRequest): Promise
   });
 }
 
+export async function createFile({ id, folder, name }: NameRequest): Promise<void> {
+  requireExact(folder);
+  const path = posix.join(folder, name);
+  await withSftp(findServer(id), { verb: 'add a file in', noun: 'folder', path: folder }, async (sftp) => {
+    await requireSameFolder(sftp, folder);
+    // Exclusive create, so a file that appeared meanwhile is never overwritten.
+    const handle = await ask<Buffer>((done) => sftp.open(path, 'wx', done)).catch(async (error) => {
+      if (statusOf(error) === 4) await requireFree(sftp, path);
+      throw error;
+    });
+    sftp.close(handle, () => {});
+  });
+}
+
 export function ask<Value>(start: (done: (error: Error | null | undefined, value: Value) => void) => void): Promise<Value> {
   return new Promise((resolve, reject) => start((error, value) => (error ? reject(error) : resolve(value))));
 }
 
-type Task = { verb: 'list' | 'read' | 'rename' | 'add a folder in'; noun: 'folder' | 'file' | 'file or folder'; path: string };
+type Task = { verb: 'list' | 'read' | 'rename' | 'add a folder in' | 'add a file in'; noun: 'folder' | 'file' | 'file or folder'; path: string };
 type SftpHolder = { client: Client | null; sftp: Promise<SFTPWrapper> | null };
 
 /** Runs on the connection's SFTP channel, with one deadline for all its steps. */
