@@ -2,17 +2,23 @@ import type { HostThemeTokens } from '@openchamber/sdk';
 import { SearchAddon, type ISearchOptions } from '@xterm/addon-search';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal, type ITheme } from '@xterm/xterm';
-import { RiArrowDownSLine, RiArrowUpSLine, RiCloseLine } from '@remixicon/react';
+import { RiArrowDownSLine, RiArrowUpSLine, RiCloseLine, RiDownload2Line, RiEraserLine, RiRefreshLine, RiZoomInLine, RiZoomOutLine } from '@remixicon/react';
 import { useEffect, useRef, useState } from 'react';
-import type { ChangedEvent, ReadAnswer } from '../contract.ts';
+import type { ChangedEvent, ReadAnswer, TerminalLogAnswer } from '../contract.ts';
 import { IconButton } from './kit.tsx';
-import { copy, messageOf, post, randomId, ServiceFailure, type Host } from './service.ts';
+import { copy, messageOf, post, randomId, sendBytes, ServiceFailure, type Host } from './service.ts';
 
 /** Tells this window from others that show the same terminal. */
 const viewer = randomId();
 // The host refuses a request over 64,000 characters.
 const MAX_INPUT = 55_000;
 const MAX_COPY = 32_000;
+const DEFAULT_FONT_SIZE = 12;
+const MIN_FONT_SIZE = 8;
+const MAX_FONT_SIZE = 24;
+/** Shared by terminals in this panel window, so a new session keeps the last size. */
+let savedFontSize = DEFAULT_FONT_SIZE;
+const encoder = new TextEncoder();
 
 /** Takes what fits one request, counted as JSON, where a line break is two characters. */
 function takeInput(text: string): string {
@@ -67,9 +73,25 @@ function resultText(query: string, results?: { resultIndex: number; resultCount:
   return results.resultIndex >= 0 ? `${results.resultIndex + 1} of ${results.resultCount}` : `${results.resultCount} matches`;
 }
 
+/** The scrollback and current screen as text, with wrapped rows joined back into lines. */
+function scrollbackText(xterm: Terminal): string {
+  const buffer = xterm.buffer.active;
+  const lines: string[] = [];
+  for (let index = 0; index < buffer.length; index += 1) {
+    const line = buffer.getLine(index);
+    if (!line) continue;
+    const text = line.translateToString(true);
+    if (line.isWrapped && lines.length > 0) lines[lines.length - 1] += text;
+    else lines.push(text);
+  }
+  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  return lines.length > 0 ? `${lines.join('\n')}\n` : '';
+}
+
 type Props = {
   host: Host;
   serverId: string;
+  serverName: string;
   shell: { id: string; end: number };
   theme: HostThemeTokens;
   /** False while another tab covers it. It keeps its size then. */
@@ -86,20 +108,33 @@ export function TerminalView(props: Props) {
   const searchInput = useRef<HTMLInputElement>(null);
   const latest = useRef(props);
   latest.current = props;
-  const terminal = useRef<{ xterm: Terminal; readUpTo: (end: number) => void }>(null);
+  const terminal = useRef<{ xterm: Terminal; readUpTo: (end: number) => void; setFont: (size: number) => void }>(null);
   const search = useRef<SearchAddon>(null);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const isSearchOpenRef = useRef(false);
   isSearchOpenRef.current = isSearchOpen;
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<{ resultIndex: number; resultCount: number }>();
+  const [fontSize, setFontSize] = useState(savedFontSize);
+  const fontSizeRef = useRef(savedFontSize);
+  fontSizeRef.current = fontSize;
+  const [isSavingLog, setIsSavingLog] = useState(false);
+
+  const applyFontSize = (next: number) => {
+    const size = Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, next));
+    savedFontSize = size;
+    fontSizeRef.current = size;
+    setFontSize(size);
+    terminal.current?.setFont(size);
+    terminal.current?.xterm.focus();
+  };
 
   useEffect(() => {
     if (!box.current) return;
     const xterm = new Terminal({
       theme: toTheme(latest.current.theme),
       fontFamily: latest.current.theme.mono,
-      fontSize: 12,
+      fontSize: savedFontSize,
       lineHeight: 1.3,
       scrollback: 10_000,
       // This is also the width of the scrollbar.
@@ -193,6 +228,11 @@ export function TerminalView(props: Props) {
       if (!latest.current.isConnected) return;
       post(host, '/terminal/size', { ...target, cols: xterm.cols, rows: xterm.rows, isFocused: document.hasFocus() }).catch(report);
     };
+    const setFont = (size: number) => {
+      xterm.options.fontSize = size;
+      fit.fit();
+      sendSize();
+    };
     let settling: ReturnType<typeof setTimeout>;
     const resizing = new ResizeObserver(() => {
       clearTimeout(settling);
@@ -206,6 +246,17 @@ export function TerminalView(props: Props) {
 
     xterm.attachCustomKeyEventHandler((event) => {
       const isShortcut = event.ctrlKey && event.shiftKey;
+      const isCommand = event.ctrlKey || event.metaKey;
+      if (isCommand && !event.altKey) {
+        const isZoomIn = event.code === 'Equal' || event.code === 'NumpadAdd';
+        const isZoomOut = !event.shiftKey && (event.code === 'Minus' || event.code === 'NumpadSubtract');
+        const isZoomReset = !event.shiftKey && (event.code === 'Digit0' || event.code === 'Numpad0');
+        if (isZoomIn || isZoomOut || isZoomReset) {
+          event.preventDefault();
+          if (event.type === 'keydown') applyFontSize(isZoomIn ? fontSizeRef.current + 1 : isZoomOut ? fontSizeRef.current - 1 : DEFAULT_FONT_SIZE);
+          return false;
+        }
+      }
       if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.code === 'KeyF') {
         event.preventDefault();
         if (event.type === 'keydown') {
@@ -230,7 +281,7 @@ export function TerminalView(props: Props) {
       return !((isShortcut || event.metaKey) && event.code === 'KeyV');
     });
 
-    terminal.current = { xterm, readUpTo };
+    terminal.current = { xterm, readUpTo, setFont };
     search.current = searchAddon;
     // A panel that loads by itself leaves the cursor where it is, such as in the chat.
     if (document.hasFocus()) xterm.focus();
@@ -293,48 +344,102 @@ export function TerminalView(props: Props) {
     terminal.current?.xterm.focus();
   };
 
+  const clearScrollback = () => {
+    const current = terminal.current;
+    if (!current) return;
+    search.current?.clearDecorations();
+    setQuery('');
+    setResults(undefined);
+    current.xterm.clearSelection();
+    current.xterm.clear();
+    current.xterm.focus();
+  };
+
+  const saveScrollback = async () => {
+    const current = terminal.current;
+    if (!current || isSavingLog) return;
+    const text = scrollbackText(current.xterm);
+    if (!text) {
+      void host.toast({ kind: 'error', message: 'There is no terminal output to save.' });
+      return;
+    }
+    current.xterm.focus();
+    setIsSavingLog(true);
+    try {
+      const answer = await sendBytes<TerminalLogAnswer>(host, '/terminal/log', { server: latest.current.serverName }, encoder.encode(text));
+      await host.toast({ kind: 'success', message: `Saved scrollback to ${answer.folder}/${answer.name}.` });
+    } catch (error) {
+      await host.toast({ kind: 'error', message: messageOf(error) });
+    } finally {
+      setIsSavingLog(false);
+    }
+  };
+
   return (
-    <div className="terminal-panel">
-      <div className="terminal-box" ref={box} data-testid="terminal" />
-      {isSearchOpen ? (
-        <div className="terminal-search" role="search" data-testid="terminal-search">
-          <input
-            ref={searchInput}
-            className="oc-sdk oc-sdk-input"
-            data-testid="terminal-search-input"
-            aria-label="Search terminal"
-            spellCheck={false}
-            autoCapitalize="off"
-            autoComplete="off"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.code === 'KeyF') {
-                event.preventDefault();
-                event.currentTarget.select();
-              } else if (event.key === 'Enter') {
-                event.preventDefault();
-                step(event.shiftKey ? 'previous' : 'next');
-              } else if (event.key === 'Escape') {
-                event.preventDefault();
-                closeSearch();
-              }
-            }}
-          />
-          <span className="terminal-search-count muted" data-testid="terminal-search-count" aria-live="polite">
-            {resultText(query, results)}
-          </span>
-          <IconButton testId="terminal-search-previous-button" label="Previous match" onClick={() => step('previous')}>
-            <RiArrowUpSLine />
-          </IconButton>
-          <IconButton testId="terminal-search-next-button" label="Next match" onClick={() => step('next')}>
-            <RiArrowDownSLine />
-          </IconButton>
-          <IconButton testId="terminal-search-close-button" label="Close search" onClick={closeSearch}>
-            <RiCloseLine />
-          </IconButton>
-        </div>
-      ) : null}
+    <div className="terminal-view">
+      <div className="terminal-bar">
+        <IconButton testId="terminal-save-button" label="Save scrollback" disabled={isSavingLog} onClick={() => void saveScrollback()}>
+          <RiDownload2Line />
+        </IconButton>
+        <IconButton testId="terminal-clear-button" label="Clear scrollback" onClick={clearScrollback}>
+          <RiEraserLine />
+        </IconButton>
+        <span className="terminal-bar-divider" aria-hidden />
+        <IconButton testId="terminal-zoom-out-button" label="Smaller terminal text" disabled={fontSize <= MIN_FONT_SIZE} onClick={() => applyFontSize(fontSize - 1)}>
+          <RiZoomOutLine />
+        </IconButton>
+        <span className="terminal-zoom muted" data-testid="terminal-zoom" aria-live="polite">
+          {fontSize}px
+        </span>
+        <IconButton testId="terminal-zoom-in-button" label="Larger terminal text" disabled={fontSize >= MAX_FONT_SIZE} onClick={() => applyFontSize(fontSize + 1)}>
+          <RiZoomInLine />
+        </IconButton>
+        <IconButton testId="terminal-zoom-reset-button" label="Reset terminal text size" onClick={() => applyFontSize(DEFAULT_FONT_SIZE)}>
+          <RiRefreshLine />
+        </IconButton>
+      </div>
+      <div className="terminal-panel">
+        <div className="terminal-box" ref={box} data-testid="terminal" />
+        {isSearchOpen ? (
+          <div className="terminal-search" role="search" data-testid="terminal-search">
+            <input
+              ref={searchInput}
+              className="oc-sdk oc-sdk-input"
+              data-testid="terminal-search-input"
+              aria-label="Search terminal"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoComplete="off"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.code === 'KeyF') {
+                  event.preventDefault();
+                  event.currentTarget.select();
+                } else if (event.key === 'Enter') {
+                  event.preventDefault();
+                  step(event.shiftKey ? 'previous' : 'next');
+                } else if (event.key === 'Escape') {
+                  event.preventDefault();
+                  closeSearch();
+                }
+              }}
+            />
+            <span className="terminal-search-count muted" data-testid="terminal-search-count" aria-live="polite">
+              {resultText(query, results)}
+            </span>
+            <IconButton testId="terminal-search-previous-button" label="Previous match" onClick={() => step('previous')}>
+              <RiArrowUpSLine />
+            </IconButton>
+            <IconButton testId="terminal-search-next-button" label="Next match" onClick={() => step('next')}>
+              <RiArrowDownSLine />
+            </IconButton>
+            <IconButton testId="terminal-search-close-button" label="Close search" onClick={closeSearch}>
+              <RiCloseLine />
+            </IconButton>
+          </div>
+        ) : null}
+      </div>
     </div>
   );
 }

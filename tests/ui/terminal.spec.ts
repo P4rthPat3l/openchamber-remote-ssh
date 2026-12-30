@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import type { Page } from '@playwright/test';
 import { expect, fill, open, pickFromMenu, press, screen, setup, test, toasts } from './fixtures.ts';
 
@@ -117,6 +118,47 @@ test('Ctrl+F searches the scrollback, Enter moves between matches, and Escape re
   await expect(page.getByTestId('terminal-input')).toBeFocused();
   await type(page, 'echo after-$((2+2))');
   await expect(screen(page)).toContainText('after-4');
+});
+
+test('the terminal toolbar zooms, saves scrollback and clears it', async ({ page }) => {
+  const { home } = await setup(page);
+  await open(page, 'toolbar');
+  await type(page, `echo kept-$((1+1)); printf 'log line\\n'; echo tail-6`);
+  await expect(screen(page)).toContainText('kept-2');
+  const zoom = page.getByTestId('terminal-zoom');
+  await expect(zoom).toHaveText('12px');
+  const fontOf = () => screen(page).evaluate((element) => getComputedStyle(element).fontSize);
+  const initialFont = await fontOf();
+  await page.getByTestId('terminal-zoom-in-button').click();
+  await expect(zoom).toHaveText('13px');
+  await expect.poll(fontOf).not.toBe(initialFont);
+  await page.getByTestId('terminal-zoom-out-button').click();
+  await expect(zoom).toHaveText('12px');
+  await expect.poll(fontOf).toBe(initialFont);
+  await page.getByTestId('terminal-zoom-out-button').click();
+  await expect(zoom).toHaveText('11px');
+  await page.keyboard.press('Control+0');
+  await expect(zoom).toHaveText('12px');
+  await page.keyboard.press('Control+=');
+  await expect(zoom).toHaveText('13px');
+  await page.getByTestId('terminal-zoom-reset-button').click();
+  await expect(zoom).toHaveText('12px');
+
+  await page.getByTestId('terminal-save-button').click();
+  await expect.poll(async () => (await toasts(page)).length).toBe(1);
+  const message = (await toasts(page))[0] ?? '';
+  expect(message).toMatch(/^Saved scrollback to ~\/.+\.log\.$/);
+  const file = message.replace(/^Saved scrollback to /, '').replace(/\.$/, '').replace(/^~\//, `${home}/`);
+  const content = readFileSync(file, 'utf8');
+  expect(content).toContain('kept-2');
+  expect(content).toContain('log line');
+  expect(content).toContain('tail-6');
+
+  await page.getByTestId('terminal-clear-button').click();
+  await expect(screen(page)).not.toContainText('kept-2');
+  await expect(screen(page)).not.toContainText('tail-6');
+  await type(page, 'echo after-$((2+3))');
+  await expect(screen(page)).toContainText('after-5');
 });
 
 test('mistakes show under their field, and without a folder only All projects can be chosen', async ({ page }) => {

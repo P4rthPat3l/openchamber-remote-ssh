@@ -655,6 +655,44 @@ button.oc-sdk-btn.icon-button:disabled,
   font-size: var(--text-meta);
 }
 
+.terminal-view {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.terminal-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  gap: calc(2rem / 14);
+  height: calc(32rem / 14);
+  padding: 0 calc(8rem / 14);
+}
+
+#root .terminal-bar .icon-button {
+  width: calc(24rem / 14);
+  height: calc(24rem / 14);
+}
+
+.terminal-bar-divider {
+  flex: none;
+  width: 1px;
+  height: calc(16rem / 14);
+  margin: 0 calc(2rem / 14);
+  background: var(--edge);
+}
+
+.terminal-zoom {
+  flex: none;
+  min-width: calc(32rem / 14);
+  font-size: var(--text-micro);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
 .terminal-panel {
   position: relative;
   display: flex;
@@ -750,6 +788,31 @@ button.oc-sdk-btn.icon-button:disabled,
   height: calc(28rem / 14);
   font-family: var(--oc-mono);
   font-size: var(--text-micro);
+}
+
+.file-filter {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: calc(4rem / 14);
+  height: calc(34rem / 14);
+  padding: 0 calc(12rem / 14);
+}
+
+.file-filter > svg {
+  color: var(--oc-muted);
+}
+
+#root .file-filter .oc-sdk-input {
+  flex: 1;
+  min-width: 0;
+  height: calc(26rem / 14);
+  font-size: var(--text-meta);
+}
+
+#root .file-filter .icon-button {
+  width: calc(24rem / 14);
+  height: calc(24rem / 14);
 }
 
 .file-list {

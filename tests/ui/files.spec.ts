@@ -253,12 +253,18 @@ test('a folder that arrives while a file is open does not move the list behind i
 
 test('the list is one stop for Tab, and says what each row is', async ({ page }) => {
   await openFiles(page, 'stops');
+  const filter = page.getByTestId('files-filter-input');
   await page.getByTestId('files-upload-button').focus();
+  await page.keyboard.press('Tab');
+  await expect(filter).toBeFocused();
   await page.keyboard.press('Tab');
   await expect(page.getByTestId('files-row-0')).toBeFocused();
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('Shift+Tab');
+  await expect(filter).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
   await expect(page.getByTestId('files-upload-button')).toBeFocused();
+  await page.keyboard.press('Tab');
   await page.keyboard.press('Tab');
   await expect(page.getByTestId('files-row-1')).toBeFocused();
   await expect(page.getByRole('button', { name: 'Folder sub' })).toBeVisible();
@@ -344,6 +350,51 @@ test('new file makes an empty file, and refuses an empty or taken name', async (
   await name.press('Enter');
   await expect(row(page, 'fresh.txt')).toBeFocused();
   await expect(row(page, 'fresh.txt')).toContainText('0 B');
+  await expect(page.getByTestId('files-new-file')).toBeHidden();
+  expect(await toasts(page)).toEqual([]);
+});
+
+test('the file filter narrows rows, says when nothing matches and clears on folder change or Escape', async ({ page }) => {
+  await openScene(page, 'filter');
+  const filter = page.getByTestId('files-filter-input');
+  await expect(filter).toBeVisible();
+  await filter.fill('B');
+  await expect(page.getByTestId('files-list').locator('.file-row')).toHaveCount(1);
+  await expect(row(page, 'b.txt')).toBeVisible();
+  await expect(row(page, 'dir')).toBeHidden();
+  await filter.fill('nothing');
+  await expect(page.getByTestId('files-no-matches')).toContainText('No matches');
+  await expect(page.getByTestId('files-list').locator('.file-row')).toHaveCount(0);
+  await page.getByTestId('files-filter-clear-button').click();
+  await expect(filter).toHaveValue('');
+  await expect(row(page, 'dir')).toBeVisible();
+  await filter.fill('link');
+  await filter.press('Escape');
+  await expect(filter).toHaveValue('');
+  await expect(row(page, 'b.txt')).toBeVisible();
+  await filter.fill('dir');
+  await row(page, 'dir').click();
+  await expect(page.getByTestId('files-path-input')).toHaveValue('/tmp/scene/dir');
+  await expect(filter).toHaveValue('');
+  expect(await toasts(page)).toEqual([]);
+});
+
+test('Alt+N opens New file and Alt+Shift+N opens New folder, but not while typing', async ({ page }) => {
+  await openScene(page, 'shortcut');
+  await page.getByTestId('files-row-0').focus();
+  await page.keyboard.press('Alt+n');
+  await expect(page.getByTestId('files-new-file')).toBeVisible();
+  await expect(page.getByTestId('files-new-file-name-input')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('files-new-file')).toBeHidden();
+  await page.getByTestId('files-row-0').focus();
+  await page.keyboard.press('Alt+Shift+N');
+  await expect(page.getByTestId('files-new-folder')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('files-new-folder')).toBeHidden();
+  const filter = page.getByTestId('files-filter-input');
+  await filter.fill('b');
+  await filter.press('Alt+n');
   await expect(page.getByTestId('files-new-file')).toBeHidden();
   expect(await toasts(page)).toEqual([]);
 });

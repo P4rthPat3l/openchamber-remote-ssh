@@ -1,6 +1,6 @@
 import { moveListSelection, navigationKey } from '@openchamber/sdk/ui';
-import { RiArrowUpLine, RiDownload2Line, RiErrorWarningLine, RiFileAddLine, RiFileLine, RiFolderAddLine, RiFolderLine, RiFolderOpenLine, RiMoreFill, RiRefreshLine } from '@remixicon/react';
-import { useEffect, useLayoutEffect, useRef, useState, type DragEvent } from 'react';
+import { RiArrowUpLine, RiCloseLine, RiDownload2Line, RiErrorWarningLine, RiFileAddLine, RiFileLine, RiFolderAddLine, RiFolderLine, RiFolderOpenLine, RiMoreFill, RiRefreshLine, RiSearchLine } from '@remixicon/react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import type { FileEntry, ListAnswer, Transfer, UploadCheckAnswer } from '../contract.ts';
 import { below, ContextMenu, type MenuAt } from './ContextMenu.tsx';
 import { Dialog } from './Dialog.tsx';
@@ -61,7 +61,9 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
   const [naming, setNaming] = useState<{ folder: string; entry?: FileEntry; newKind?: 'file' | 'folder' }>();
   const [deleting, setDeleting] = useState<{ folder: string; entry: FileEntry; index: number }>();
   const [isDropping, setIsDropping] = useState(false);
+  const [filter, setFilter] = useState('');
   const view = useRef<HTMLDivElement>(null);
+  const filterInput = useRef<HTMLInputElement>(null);
   const latest = useRef(0);
   const hadFocus = useRef(false);
   const openedRow = useRef<number>(undefined);
@@ -75,6 +77,10 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
   const busy = !isConnected ? 'Connect again first.' : transfer?.status === 'running' ? `Wait until the ${transfer.kind} ends.` : undefined;
   /** A new name during a delete would lead it to other items. */
   const changeRefusal = !isConnected || (transfer?.kind === 'delete' && transfer.serverId === serverId) ? busy : undefined;
+  const shownEntries = useMemo(() => {
+    const needle = filter.toLowerCase();
+    return !list || needle === '' ? (list?.entries ?? []) : list.entries.filter((entry) => entry.name.toLowerCase().includes(needle));
+  }, [list, filter]);
 
   const load = async (path: string) => {
     if (!isConnected) return;
@@ -99,6 +105,9 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
   };
 
   useEffect(() => void load(folder), []);
+  useEffect(() => {
+    setFilter('');
+  }, [list?.path]);
 
   // An upload into the folder that is shown, or a delete in it, has ended, was cancelled or began.
   const change = transfer && transfer.kind !== 'download' && transfer.serverId === serverId && transfer.folder === list?.path ? `${transfer.id} ${transfer.status}` : '';
@@ -132,9 +141,11 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
     wanted.current = undefined;
     const active = document.activeElement;
     if (next.folder !== list.path || !document.hasFocus() || (active !== document.body && !view.current?.contains(active))) return;
-    const index = next.isGone ? Math.min(next.index, list.entries.length - 1) : found;
-    (view.current?.querySelector<HTMLElement>(`.file-list [data-index="${index}"]`) ?? view.current?.querySelector('input'))?.focus();
-  }, [list]);
+    const shown = next.isGone ? null : shownEntries.findIndex(({ name }) => name === next.name);
+    const index = next.isGone ? Math.min(next.index, shownEntries.length - 1) : shown;
+    if (index !== null && index >= 0) view.current?.querySelector<HTMLElement>(`.file-list [data-index="${index}"]`)?.focus();
+    else (filterInput.current ?? view.current?.querySelector('input'))?.focus();
+  }, [list, shownEntries]);
 
   useLayoutEffect(() => {
     if (file || openedRow.current === undefined || !document.hasFocus()) return;
@@ -204,6 +215,7 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
       if (entry) await post(host, '/files/rename', { id: serverId, folder, name: entry.name, newName: name });
       else if (newKind === 'file') await post(host, '/files/file', { id: serverId, folder, name });
       else await post(host, '/files/folder', { id: serverId, folder, name });
+      setFilter('');
       wanted.current = { folder, name, isGone: false, index: 0 };
     } finally {
       // Also after a failure, which may show a taken name or a change that came through late.
@@ -237,7 +249,18 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
   };
 
   return (
-    <div className="layers" ref={view}>
+    <div
+      className="layers"
+      ref={view}
+      onKeyDown={(event) => {
+        if (!event.altKey || event.ctrlKey || event.metaKey || event.code !== 'KeyN') return;
+        const target = event.target;
+        if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || (target instanceof HTMLElement && target.isContentEditable)) return;
+        if (!list || file || menu || naming || deleting || asking || saving || view.current?.querySelector('dialog[open]')) return;
+        event.preventDefault();
+        askName(undefined, event.shiftKey ? 'folder' : 'file');
+      }}
+    >
       <div className="layer" data-hidden={file !== undefined}>
         <div className="folder-bar">
           <IconButton testId="files-up-button" label="Up one folder" disabled={current === '/'} onClick={() => void load(parentPath(current))}>
@@ -265,7 +288,7 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
           </IconButton>
           <IconButton
             testId="files-new-file-button"
-            label="New file"
+            label="New file (Alt+N)"
             title={changeRefusal ?? (!list || failed ? 'Open a folder first.' : undefined)}
             disabled={changeRefusal !== undefined || !list || failed !== undefined}
             onClick={() => askName(undefined, 'file')}
@@ -274,7 +297,7 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
           </IconButton>
           <IconButton
             testId="files-new-folder-button"
-            label="New folder"
+            label="New folder (Alt+Shift+N)"
             title={changeRefusal ?? (!list || failed ? 'Open a folder first.' : undefined)}
             disabled={changeRefusal !== undefined || !list || failed !== undefined}
             onClick={() => askName()}
@@ -283,6 +306,41 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
           </IconButton>
           <UploadButton testId="files-upload-button" disabledReason={busy ?? (!list || failed ? 'Open a folder first.' : undefined)} onFiles={(files) => void startUpload(files)} />
         </div>
+        {list && !failed && list.entries.length > 0 ? (
+          <div className="file-filter">
+            <RiSearchLine aria-hidden />
+            <input
+              ref={filterInput}
+              className="oc-sdk oc-sdk-input"
+              data-testid="files-filter-input"
+              aria-label="Filter files by name"
+              placeholder="Filter files"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoComplete="off"
+              value={filter}
+              onChange={(event) => setFilter(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape' && filter !== '') {
+                  event.preventDefault();
+                  setFilter('');
+                }
+              }}
+            />
+            {filter !== '' ? (
+              <IconButton
+                testId="files-filter-clear-button"
+                label="Clear filter"
+                onClick={() => {
+                  setFilter('');
+                  filterInput.current?.focus();
+                }}
+              >
+                <RiCloseLine />
+              </IconButton>
+            ) : null}
+          </div>
+        ) : null}
         {failed ? (
           <div className="file-list">
             <Message testId="files-error" icon={<RiErrorWarningLine className="error" />} title="Cannot open this folder" body={failed.message}>
@@ -316,7 +374,7 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
               const index = event.target instanceof HTMLElement ? event.target.closest('.file-line')?.querySelector<HTMLElement>('.file-row')?.dataset.index : undefined;
               if (!step || index === undefined) return;
               event.preventDefault();
-              const next = moveListSelection(list.entries.map((_, position) => ({ id: String(position) })), index, step);
+              const next = moveListSelection(shownEntries.map((_, position) => ({ id: String(position) })), index, step);
               event.currentTarget.querySelector<HTMLElement>(`[data-index="${next}"]`)?.focus();
             }}
           >
@@ -325,7 +383,10 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
                 <UploadButton testId="files-empty-upload-button" hasText disabledReason={busy} onFiles={(files) => void startUpload(files)} />
               </Message>
             ) : null}
-            {list.entries.map((entry, index) => (
+            {list.entries.length > 0 && shownEntries.length === 0 ? (
+              <Message testId="files-no-matches" icon={<RiSearchLine />} title="No matches" body={`No files or folders match "${filter}".`} />
+            ) : null}
+            {shownEntries.map((entry, index) => (
               <div
                 // Two names that are not UTF-8 can read the same, so the place is the key.
                 key={index}
@@ -374,7 +435,7 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
             ))}
             {list.more > 0 ? (
               <p className="file-more muted" data-testid="files-more">
-                {list.more.toLocaleString('en')} more {list.more === 1 ? 'item is' : 'items are'} not shown.
+                {list.more.toLocaleString('en')} more {list.more === 1 ? 'item is' : 'items are'} not shown.{filter !== '' ? ' The filter covers the items loaded here.' : ''}
               </p>
             ) : null}
           </div>

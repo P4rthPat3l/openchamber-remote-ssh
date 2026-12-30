@@ -24783,6 +24783,7 @@ var fileSaveQuery = object({
   bom: _enum(["0", "1"]),
   overwrite: _enum(["0", "1"]).default("0")
 });
+var terminalLogQuery = object({ server: string2().max(1000) });
 var localRequest = object({ folder: string2().nullable() });
 var localFolderRequest = object({ folder: string2().startsWith("/"), name: fileName });
 var downloadRequest = object({ id, path: string2(), folder: string2().startsWith("/"), isReplacing: boolean2() });
@@ -25872,9 +25873,10 @@ function explain2(error, { user, host }, { verb, noun, path }) {
 }
 
 // src/service/local.ts
-import { mkdir, readdir as readdir2, stat } from "node:fs/promises";
+import { mkdir, readdir as readdir2, rm, stat, writeFile as writeFile2 } from "node:fs/promises";
 import { homedir as homedir2 } from "node:os";
 import { join as join4 } from "node:path";
+var MAX_LOG = 32 * 1024 * 1024;
 var names2 = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 var isFolder = (path) => stat(path).then((stats) => stats.isDirectory(), () => false);
 function inTime(folder, work, limit = 4000) {
@@ -25900,6 +25902,39 @@ async function addFolder({ folder, name }) {
       throw new ServiceError("FAILED", `You are not allowed to create a folder in ${folder}.`);
     throw new ServiceError("FAILED", `Could not create ${name} in ${folder}. ${messageOf(error)}`);
   }));
+}
+var slug = (name) => name.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "server";
+function stamp(date) {
+  const pad = (value) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+}
+async function saveTerminalLog(server, bytes) {
+  if (bytes.length > MAX_LOG)
+    throw new ServiceError("FAILED", "The terminal output is larger than 32 MB, so it was not saved.");
+  const folder = await downloadsFolder();
+  const base = `remote-ssh-${slug(server)}-${stamp(new Date)}`;
+  const codeOf = (error) => error instanceof Error && "code" in error ? error.code : undefined;
+  for (let attempt = 0;attempt < 100; attempt += 1) {
+    const name = attempt === 0 ? `${base}.log` : `${base}-${attempt + 1}.log`;
+    const path = join4(folder, name);
+    try {
+      await inTime(path, writeFile2(path, bytes, { flag: "wx", mode: 384 }));
+      return { folder: folder === homedir2() ? "~" : shortenHome(folder), name };
+    } catch (error) {
+      const code = codeOf(error);
+      if (code === "EEXIST")
+        continue;
+      await rm(path, { force: true }).catch(() => {});
+      if (code === "ENOSPC" || code === "EDQUOT")
+        throw new ServiceError("FAILED", "The disk of this computer is full, so the log was not saved.");
+      if (code === "EACCES" || code === "EPERM" || code === "EROFS")
+        throw new ServiceError("FAILED", `You are not allowed to save in ${shortenHome(folder)}.`);
+      if (error instanceof ServiceError)
+        throw error;
+      throw new ServiceError("FAILED", `Could not save ${name} in ${shortenHome(folder)}. ${messageOf(error)}`);
+    }
+  }
+  throw new ServiceError("FAILED", `Could not find a free name for the log in ${shortenHome(folder)}.`);
 }
 async function listLocal(asked) {
   const downloads = await downloadsFolder();
@@ -26173,7 +26208,7 @@ function projectOf(directory) {
 // src/service/transfers.ts
 import { randomBytes as randomBytes2 } from "node:crypto";
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { appendFile, link, lstat, open as open2, rename as rename2, rm, stat as stat2 } from "node:fs/promises";
+import { appendFile, link, lstat, open as open2, rename as rename2, rm as rm2, stat as stat2 } from "node:fs/promises";
 import { join as join5, posix as posix3 } from "node:path";
 
 // src/service/delete.ts
@@ -26649,7 +26684,7 @@ async function fetchFile(download, running) {
       await rename2(part, target);
     }
   } finally {
-    await rm(part, { force: true }).catch(() => {});
+    await rm2(part, { force: true }).catch(() => {});
   }
 }
 async function placeNew(download, part, target) {
@@ -26843,6 +26878,11 @@ var routes = new Map([
   }],
   ["/local/list", (body) => listLocal(localRequest.parse(body).folder)],
   ["/local/folder", (body) => addFolder(localFolderRequest.parse(body))],
+  ["/terminal/log", (body, query) => {
+    if (!Buffer.isBuffer(body))
+      throw new ServiceError("BAD_REQUEST", "The log is sent as bytes.");
+    return saveTerminalLog(terminalLogQuery.parse(Object.fromEntries(query)).server, body);
+  }],
   ["/download/start", (body) => startDownload(downloadRequest.parse(body))],
   ["/transfer/cancel", (body) => cancelTransfer(transferRequest.parse(body).id)],
   ["/transfer/retry", (body) => retryTransfer(transferRequest.parse(body).id)],

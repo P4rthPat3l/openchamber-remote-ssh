@@ -21,6 +21,7 @@ import {
   serverRequest,
   sizeRequest,
   stateRequest,
+  terminalLogQuery,
   transferRequest,
   trustRequest,
   uploadCheckRequest,
@@ -34,7 +35,7 @@ import { connect, disconnect, entryOf, forgetConnection, NOT_DELETED, NOT_SAVED,
 import { messageOf, ServiceError } from './errors.ts';
 import { announceState } from './events.ts';
 import { createFile, createFolder, listFolder, readRemoteFile, renameItem, saveRemoteFile } from './files.ts';
-import { addFolder, listLocal } from './local.ts';
+import { addFolder, listLocal, saveTerminalLog } from './local.ts';
 import { closeProbe, listProbe, startProbe, trustFromProbe } from './probe.ts';
 import { projectOf } from './project.ts';
 import { canSaveSecrets, clearSecret, storeSecret } from './secrets.ts';
@@ -161,6 +162,10 @@ const routes = new Map<string, (body: unknown, query: URLSearchParams) => unknow
   }],
   ['/local/list', (body) => listLocal(localRequest.parse(body).folder)],
   ['/local/folder', (body) => addFolder(localFolderRequest.parse(body))],
+  ['/terminal/log', (body, query) => {
+    if (!Buffer.isBuffer(body)) throw new ServiceError('BAD_REQUEST', 'The log is sent as bytes.');
+    return saveTerminalLog(terminalLogQuery.parse(Object.fromEntries(query)).server, body);
+  }],
   ['/download/start', (body) => startDownload(downloadRequest.parse(body))],
   ['/transfer/cancel', (body) => cancelTransfer(transferRequest.parse(body).id)],
   ['/transfer/retry', (body) => retryTransfer(transferRequest.parse(body).id)],

@@ -22,8 +22,8 @@ An OpenChamber extension that adds an SSH terminal and file browser to the right
 | --- | --- |
 | Servers | Add, edit, group and remove saved servers. Hosts from `~/.ssh/config` are suggested while you type. A server can be shown in one project or in All projects. |
 | Connection test | Test the host, sign-in and key from the form, and pick a remote folder, before saving. A new host asks you to trust its fingerprint before any password is sent. |
-| Terminal | Open a full interactive shell in the server's folder. It keeps running when you leave the panel or reload the window. Ctrl+F searches the scrollback. |
-| Files | Browse folders, edit and save text files, rename, create files and folders, and delete. Hidden files are listed, folders first. |
+| Terminal | Open a full interactive shell in the server's folder. It keeps running when you leave the panel or reload the window. Ctrl+F searches the scrollback. Zoom, clear or save the scrollback. |
+| Files | Browse folders, filter by name, edit and save text files, rename, create files and folders, and delete. Hidden files are listed, folders first. |
 | Transfers | Upload files by button or drag and drop. Download asks where to save, starting in Downloads or the last folder used. |
 
 ## Use
@@ -49,6 +49,9 @@ Mistakes are checked when you press Save and shown under each field.
 - A second OpenChamber window shows the same terminal. Its size follows the window you last typed or clicked in.
 - Ctrl+Shift+C copies selected text, Ctrl+Shift+V pastes it, and Ctrl+Shift+Up moves focus to the tabs.
 - Ctrl+F, or Cmd+F on a Mac, searches the scrollback. Matches are highlighted and counted. Enter and Shift+Enter move between matches, and Escape closes the search bar and returns to the terminal.
+- The bar above the terminal saves or clears the scrollback and changes its text size. Ctrl+=, Ctrl+- and Ctrl+0, or Cmd on a Mac, zoom too. The size runs from 8 px to 24 px and new terminals keep the last size.
+- Save scrollback writes the output to a new `.log` file in Downloads, or the home folder if Downloads is missing. The name includes the server and the time. An existing file is never replaced.
+- Clear scrollback clears the scrollback and screen, leaving the current line. The shell keeps running.
 - When the connection drops, the screen stays readable. Reconnect starts a new session in the server's folder. Programs from the old session do not come back.
 
 ### Files
@@ -59,6 +62,8 @@ Mistakes are checked when you press Save and shown under each field.
 - If the file changed on the server since you opened it, Save does not overwrite it silently. Reload discards your changes and opens the newer copy, Overwrite replaces the server copy with yours, or Keep editing leaves both alone. A file deleted on the server is not recreated.
 - Leaving the file, the server, disconnecting, reconnecting, removing the server or closing the window with unsaved changes asks first.
 - Saving waits while an upload, download or delete runs.
+- Type in Filter files to show names that contain the text, ignoring case. Clear it with the button, Escape, or by opening another folder.
+- Alt+N, or Option+N on a Mac, opens New file. Alt+Shift+N opens New folder. Neither runs while typing in a field or while a window is open.
 - The row menu has Rename, Copy path and Delete from server. Files also have Edit and Download. Folders have Open.
 - Upload files with the button above the list, or drop them on it. A file with the same name is replaced only after you agree.
 - Download asks where to save each time. It starts in Downloads, then at the last folder you used, and can create a new folder there.
@@ -94,6 +99,7 @@ Plans only; timing and order may change.
 - Saved passwords and passphrases are in the system keyring, listed as "Remote SSH" with the server's name. Removing a server deletes its entry. Removing the whole extension does not, so remove your servers first.
 - Key files are never copied. `~/.ssh/config` is only read. `~/.ssh/known_hosts` is neither read nor changed.
 - A file being uploaded is kept in the extension's folder until the server has it.
+- Saved terminal scrollback goes to Downloads, or the home folder if Downloads is missing, and not to the extension's folder.
 
 ## Permissions
 
@@ -114,8 +120,9 @@ Remote SSH has no analytics and no server of its own. It contacts a server only 
 - Test connection and Browse folders give up after 8 seconds. A saved password or passphrase that cannot be read in 3 seconds is asked for in the form for that test. A test does not save anything.
 - One terminal for each server.
 - A text file up to 1 MB opens to read and edit. A save that would grow it beyond 1 MB is refused.
-- A folder shows its first 5,000 items.
+- A folder shows its first 5,000 items, and the file filter searches only the items loaded in the list.
 - Folders are not uploaded or downloaded.
+- The terminal keeps the last 10,000 lines. Saving scrollback writes those lines to a new file of at most 32 MB in Downloads or the home folder.
 - One upload, download, delete or save runs at a time.
 - A file whose name is not valid UTF-8 cannot be renamed, deleted or saved from the panel. Use the terminal.
 - A dropped connection during an upload or save can leave a hidden file whose name starts with `.remote-ssh-` on the server.

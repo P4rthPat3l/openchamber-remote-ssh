@@ -77,6 +77,7 @@ export const fileSaveQuery = z.object({
   bom: z.enum(['0', '1']),
   overwrite: z.enum(['0', '1']).default('0'),
 });
+export const terminalLogQuery = z.object({ server: z.string().max(1000) });
 export const localRequest = z.object({ folder: z.string().nullable() });
 export const localFolderRequest = z.object({ folder: z.string().startsWith('/'), name: fileName });
 export const downloadRequest = z.object({ id, path: z.string(), folder: z.string().startsWith('/'), isReplacing: z.boolean() });
@@ -199,6 +200,7 @@ export type ReadAnswer = { from: number; data: string; seen: number };
 
 /** What the service announces under the topic `changed`: the new `end` of each shell by server id. */
 export type ChangedEvent = { terminals: Record<string, number>; isStateChanged: boolean };
+export type TerminalLogAnswer = { folder: string; name: string };
 
 export type ErrorCode = 'BAD_FIELD' | 'BAD_REQUEST' | 'BAD_STORE' | 'BUSY' | 'CONFLICT' | 'EXISTS' | 'NOT_FOUND' | 'DENIED' | 'TIMEOUT' | 'STALE' | 'FAILED';
 export type ErrorAnswer = { error: { code: ErrorCode; message: string; fields?: Record<string, string> } };

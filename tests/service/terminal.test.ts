@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
-import type { ChangedEvent, ReadAnswer } from '../../src/contract.ts';
+import type { ChangedEvent, ReadAnswer, TerminalLogAnswer } from '../../src/contract.ts';
 import { startService, startSshd, stopServices, temporaryFolder, type Service, type Sshd } from './harness.ts';
 
 let sshd: Sshd;
@@ -30,6 +30,25 @@ test('a saved server opens a terminal, and exit ends the session', async () => {
   // What was on screen stays readable, and nothing more can be typed.
   expect(await service.output('first', shell, /one2three/)).toContain('exit 3');
   expect((await service.type('first', shell, 'x')).body.error?.code).toBe('STALE');
+});
+
+test('terminal scrollback saves as a private new file in Downloads or home', async () => {
+  const text = new TextEncoder().encode('scroll one\nscroll two\n');
+  const saved = await service.bytes<TerminalLogAnswer>('/terminal/log?server=prod%20box', text);
+  expect(saved.status).toBe(200);
+  expect(saved.body).toEqual({ folder: '~', name: expect.stringMatching(/^remote-ssh-prod-box-\d{8}-\d{6}\.log$/) });
+  const first = join(service.home, saved.body.name);
+  expect(readFileSync(first, 'utf8')).toBe('scroll one\nscroll two\n');
+  expect(statSync(first).mode & 0o777).toBe(0o600);
+
+  const downloads = join(service.home, 'Downloads');
+  mkdirSync(downloads);
+  const inside = await service.bytes<TerminalLogAnswer>('/terminal/log?server=../../etc/passwd', text);
+  expect(inside.status).toBe(200);
+  expect(inside.body.folder).toBe('~/Downloads');
+  expect(inside.body.name).toMatch(/^remote-ssh-[\w.-]+-\d{8}-\d{6}\.log$/);
+  expect(inside.body.name).not.toContain('/');
+  expect(readFileSync(join(downloads, inside.body.name), 'utf8')).toBe('scroll one\nscroll two\n');
 });
 
 test('a trusted server connects without a question', async () => {

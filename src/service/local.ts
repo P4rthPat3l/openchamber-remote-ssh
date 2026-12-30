@@ -1,10 +1,13 @@
-import { mkdir, readdir, stat } from 'node:fs/promises';
+import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { LocalAnswer, LocalFolderRequest } from '../contract.ts';
+import type { LocalAnswer, LocalFolderRequest, TerminalLogAnswer } from '../contract.ts';
 import { runCommand } from './command.ts';
 import { messageOf, ServiceError } from './errors.ts';
+import { shortenHome } from './ssh-config.ts';
 import { readLastFolder } from './store.ts';
+
+const MAX_LOG = 32 * 1024 * 1024;
 
 const names = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
@@ -38,6 +41,43 @@ export async function addFolder({ folder, name }: LocalFolderRequest): Promise<v
       throw new ServiceError('FAILED', `Could not create ${name} in ${folder}. ${messageOf(error)}`);
     }),
   );
+}
+
+const slug = (name: string) =>
+  name
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40) || 'server';
+
+function stamp(date: Date): string {
+  const pad = (value: number) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+}
+
+/** Saves terminal scrollback to Downloads, or the home folder, without replacing a file that is there. */
+export async function saveTerminalLog(server: string, bytes: Buffer): Promise<TerminalLogAnswer> {
+  if (bytes.length > MAX_LOG) throw new ServiceError('FAILED', 'The terminal output is larger than 32 MB, so it was not saved.');
+  const folder = await downloadsFolder();
+  const base = `remote-ssh-${slug(server)}-${stamp(new Date())}`;
+  const codeOf = (error: unknown) => (error instanceof Error && 'code' in error ? error.code : undefined);
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const name = attempt === 0 ? `${base}.log` : `${base}-${attempt + 1}.log`;
+    const path = join(folder, name);
+    try {
+      await inTime(path, writeFile(path, bytes, { flag: 'wx', mode: 0o600 }));
+      return { folder: folder === homedir() ? '~' : shortenHome(folder), name };
+    } catch (error) {
+      const code = codeOf(error);
+      if (code === 'EEXIST') continue;
+      await rm(path, { force: true }).catch(() => {});
+      if (code === 'ENOSPC' || code === 'EDQUOT') throw new ServiceError('FAILED', 'The disk of this computer is full, so the log was not saved.');
+      if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') throw new ServiceError('FAILED', `You are not allowed to save in ${shortenHome(folder)}.`);
+      if (error instanceof ServiceError) throw error;
+      throw new ServiceError('FAILED', `Could not save ${name} in ${shortenHome(folder)}. ${messageOf(error)}`);
+    }
+  }
+  throw new ServiceError('FAILED', `Could not find a free name for the log in ${shortenHome(folder)}.`);
 }
 
 /** The folders of one folder on this computer. Null is where the last download went, or Downloads. */
