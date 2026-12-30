@@ -11,6 +11,7 @@ export function Dialog(props: {
   cancelLabel?: string;
   isDestructive?: boolean;
   confirmDisabled?: boolean;
+  extraAction?: { label: string; testId: string; onClick: () => void; isDestructive?: boolean };
   onConfirm: () => void;
   onCancel: () => void;
 }) {
@@ -34,6 +35,14 @@ export function Dialog(props: {
       )}
       {props.children}
       <div className="dialog-actions">
+        {props.extraAction ? (
+          <Button
+            testId={props.extraAction.testId}
+            label={props.extraAction.label}
+            variant={props.extraAction.isDestructive ? 'destructive' : 'outline'}
+            onClick={props.extraAction.onClick}
+          />
+        ) : null}
         <Button testId={`${props.testId}-cancel-button`} label={props.cancelLabel ?? 'Cancel'} variant="outline" onClick={props.onCancel} />
         <Button testId={`${props.testId}-confirm-button`} label={props.confirmLabel} variant={props.isDestructive ? 'destructive' : 'default'} disabled={props.confirmDisabled} onClick={props.onConfirm} />
       </div>

@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import ssh2 from 'ssh2';
-import type { DeleteRequest, FileAnswer, ListAnswer, State, Transfer } from '../../src/contract.ts';
+import type { DeleteRequest, FileAnswer, FileSaveAnswer, ListAnswer, State, Transfer } from '../../src/contract.ts';
 import { attributes, startFake, startProxy, startService, startSshd, stopServices, type Service, type Sshd } from './harness.ts';
 
 let sshd: Sshd;
@@ -79,7 +80,16 @@ test('a folder with more than 5,000 items gives 5,000 and says how many more', a
 });
 
 test('a text file up to 1 MB is read, also through a link and with an odd name', async () => {
-  expect((await read('/srv/files/file-link')).body).toEqual({ path: '/srv/files/file-link', size: 28, kind: 'text', text: 'first line\nnaïve 😀 text\n' });
+  const linked = 'first line\nnaïve 😀 text\n';
+  expect((await read('/srv/files/file-link')).body).toEqual({
+    path: '/srv/files/file-link',
+    size: Buffer.byteLength(linked),
+    kind: 'text',
+    text: linked,
+    version: createHash('sha256').update(linked).digest('hex'),
+    lineEnding: 'lf',
+    hasBom: false,
+  });
   for (const name of ['with space', 'it\'s "quoted"', '-dash']) expect((await read(`/srv/files/${name}`)).body).toMatchObject({ kind: 'text', text: '' });
   const exact = (await read('/srv/files/exact.txt')).body;
   expect(exact).toMatchObject({ kind: 'text', size: 1_048_576 });
@@ -223,6 +233,7 @@ test('a file the server names too large is refused without reading it', async ()
 
 const change = (route: 'rename' | 'folder' | 'file' | 'delete', body: object, id = 'files') => service.post(`/files/${route}`, { id, ...body });
 const sh = (script: string) => sshd.exec('sh', '-c', script);
+const content = (path: string) => sh(`cat ${path}`);
 /** A folder of the user with what the script makes in it. */
 const scene = (name: string, script: string) => {
   const folder = `/srv/change/${name}`;
@@ -233,6 +244,17 @@ const scene = (name: string, script: string) => {
 const snapshot = (folder: string) =>
   sh(`cd ${folder} && find . | sort | while read -r item; do if [ -h "$item" ]; then echo "$item -> $(readlink "$item")"; elif [ -f "$item" ]; then echo "$item = $(cat "$item")"; else echo "$item $(stat -c %F "$item")"; fi; done`);
 const listed = (folder: string) => sh(`ls -A ${folder}`).split('\n').filter(Boolean);
+
+const encoder = new TextEncoder();
+const saveBytes = (path: string, bytes: Uint8Array<ArrayBuffer>, query: Record<string, string>, id = 'files') =>
+  service.bytes<FileSaveAnswer>(`/files/save?${new URLSearchParams({ id, path, ...query })}`, bytes);
+/** Saves with the version and format the reader saw. */
+async function saveText(path: string, text: string, options: { overwrite?: boolean; version?: string; lineEnding?: string; bom?: string; id?: string } = {}) {
+  const id = options.id ?? 'files';
+  const { body: file } = await read(path, id);
+  if (file.kind !== 'text') throw new Error(`not text: ${path}`);
+  return saveBytes(path, encoder.encode(text), { version: options.version ?? file.version, lineEnding: options.lineEnding ?? file.lineEnding, bom: options.bom ?? (file.hasBom ? '1' : '0'), overwrite: options.overwrite ? '1' : '0' }, id);
+}
 
 async function ended(): Promise<Transfer> {
   for (const start = Date.now(); ; await Bun.sleep(20)) {
@@ -297,6 +319,140 @@ test('new file makes an empty file, takes odd names and leaves what is there alo
   for (const odd of ODD) expect((await change('file', { folder, name: odd })).status).toBe(200);
   expect((await list(folder)).body.entries.filter(({ kind }) => kind === 'file')).toHaveLength(ODD.length + 2);
   expect(snapshot(folder)).toContain('./kept = kept');
+});
+
+test('saving keeps permissions, line endings and byte order mark, and follows a link to its target', async () => {
+  const folder = scene(
+    'save',
+    `printf 'one\\ntwo\\n' > lf.txt && printf 'one\\r\\ntwo\\r\\n' > crlf.txt && printf '\\357\\273\\277one\\ntwo\\n' > bom.txt && chmod 640 lf.txt && chmod 751 crlf.txt && chmod 600 bom.txt && echo keep > linked && ln -s linked link`,
+  );
+  const lf = await saveText(`${folder}/lf.txt`, 'one\ntwo\nthree\n');
+  expect(lf.status).toBe(200);
+  expect(lf.body).toEqual({ version: createHash('sha256').update('one\ntwo\nthree\n').digest('hex'), size: 14 });
+  expect(content(`${folder}/lf.txt`)).toBe('one\ntwo\nthree');
+  expect(sh(`stat -c %a ${folder}/lf.txt`)).toBe('640');
+  expect(sh(`ls -A ${folder}`).split('\n').sort()).toEqual(['bom.txt', 'crlf.txt', 'lf.txt', 'link', 'linked']);
+
+  await saveText(`${folder}/crlf.txt`, 'one\ntwo\nthree\n');
+  expect((await read(`${folder}/crlf.txt`)).body).toMatchObject({ kind: 'text', text: 'one\r\ntwo\r\nthree\r\n', lineEnding: 'crlf', hasBom: false });
+  expect(sh(`stat -c %a ${folder}/crlf.txt`)).toBe('751');
+
+  await saveText(`${folder}/bom.txt`, 'un\ndeux\n');
+  const bom = (await read(`${folder}/bom.txt`)).body;
+  expect(bom).toMatchObject({ kind: 'text', text: 'un\ndeux\n', lineEnding: 'lf', hasBom: true });
+  expect(bom.kind === 'text' ? bom.size : 0).toBe(3 + Buffer.byteLength('un\ndeux\n'));
+  expect(sh(`stat -c %a ${folder}/bom.txt`)).toBe('600');
+
+  await saveText(`${folder}/link`, 'kept!\n');
+  expect(sh(`readlink ${folder}/link`)).toBe('linked');
+  expect(content(`${folder}/linked`)).toBe('kept!');
+});
+
+test('saving refuses a file changed meanwhile, even with the same size and time, unless told to overwrite', async () => {
+  const folder = scene('conflict', `printf 'aaaa' > f.txt && chmod 640 f.txt`);
+  const before = (await read(`${folder}/f.txt`)).body;
+  if (before.kind !== 'text') throw new Error('not text');
+  const time = sh(`stat -c %Y ${folder}/f.txt`);
+  sh(`printf 'bbbb' > ${folder}/f.txt && touch -d @${time} ${folder}/f.txt`);
+  const query = { version: before.version, lineEnding: before.lineEnding, bom: before.hasBom ? '1' : '0', overwrite: '0' };
+  const refused = await saveBytes(`${folder}/f.txt`, encoder.encode('mine'), query);
+  expect(refused.status).toBe(400);
+  expect(refused.body.error).toEqual({ code: 'CONFLICT', message: 'f.txt changed on the server since you opened it.' });
+  expect(content(`${folder}/f.txt`)).toBe('bbbb');
+  expect(sh(`stat -c %a ${folder}/f.txt`)).toBe('640');
+
+  const overwritten = await saveBytes(`${folder}/f.txt`, encoder.encode('mine'), { ...query, overwrite: '1' });
+  expect(overwritten.status).toBe(200);
+  expect(content(`${folder}/f.txt`)).toBe('mine');
+  expect(sh(`stat -c %a ${folder}/f.txt`)).toBe('640');
+});
+
+test('saving refuses a missing file, mixed line endings, invalid text and a file over 1 MB, and leaves them alone', async () => {
+  const folder = scene('savestop', `printf 'a\\r\\nb\\n' > mixed.txt && printf 'gone' > gone.txt && printf 'ok' > ok.txt && chmod 600 ok.txt`);
+  const mixed = (await read(`${folder}/mixed.txt`)).body;
+  if (mixed.kind !== 'text') throw new Error('not text');
+  expect(mixed.lineEnding).toBe('mixed');
+  const mixedSave = await saveBytes(`${folder}/mixed.txt`, encoder.encode('mine\n'), { version: mixed.version, lineEnding: 'lf', bom: '0' });
+  expect(mixedSave.body.error).toEqual({ code: 'FAILED', message: 'mixed.txt has line endings that cannot be preserved here.' });
+  expect(content(`${folder}/mixed.txt`)).toBe('a\r\nb');
+
+  const gone = (await read(`${folder}/gone.txt`)).body;
+  if (gone.kind !== 'text') throw new Error('not text');
+  sh(`rm ${folder}/gone.txt`);
+  const goneSave = await saveBytes(`${folder}/gone.txt`, encoder.encode('mine'), { version: gone.version, lineEnding: gone.lineEnding, bom: '0' });
+  expect(goneSave.body.error).toEqual({ code: 'NOT_FOUND', message: 'gone.txt is no longer on the server.' });
+  expect(sh(`test -e ${folder}/gone.txt || echo missing`)).toBe('missing');
+
+  const ok = (await read(`${folder}/ok.txt`)).body;
+  if (ok.kind !== 'text') throw new Error('not text');
+  const invalid = await saveBytes(`${folder}/ok.txt`, new Uint8Array([0xff, 0xfe]), { version: ok.version, lineEnding: ok.lineEnding, bom: '0' });
+  expect(invalid.body.error).toEqual({ code: 'BAD_REQUEST', message: 'The text is not valid UTF-8.' });
+  expect(content(`${folder}/ok.txt`)).toBe('ok');
+
+  const huge = encoder.encode('a'.repeat(1_048_577));
+  const tooBig = await saveBytes(`${folder}/ok.txt`, huge, { version: ok.version, lineEnding: ok.lineEnding, bom: '0' });
+  expect(tooBig.body.error).toEqual({ code: 'FAILED', message: 'ok.txt is larger than 1 MB, so it cannot be saved here.' });
+  expect(content(`${folder}/ok.txt`)).toBe('ok');
+  expect(sh(`stat -c %a ${folder}/ok.txt`)).toBe('600');
+  expect(sh(`find ${folder} -name '.remote-ssh-*'`)).toBe('');
+});
+
+test('a save sees a change made while it writes, keeps the server file and removes its hidden file', async () => {
+  const contents = ['first', 'other'];
+  let readOpens = 0;
+  const handles = new Map<string, string>();
+  const written: string[] = [];
+  const unlinked: string[] = [];
+  const fake = await startFake((sftp) => {
+    const { OK, EOF, NO_SUCH_FILE } = ssh2.utils.sftp.STATUS_CODE;
+    sftp.on('LSTAT', (id, path) => (path === '/x/a.txt' ? sftp.attrs(id, attributes(FILE | 0o640, 5)) : sftp.status(id, NO_SUCH_FILE)));
+    sftp.on('OPEN', (id, filename) => {
+      if (filename === '/x/a.txt') {
+        const handle = `read-${++readOpens}`;
+        handles.set(handle, contents[Math.min(readOpens, contents.length) - 1] ?? 'other');
+        sftp.handle(id, Buffer.from(handle));
+      } else if (filename.startsWith('/x/.remote-ssh-')) {
+        written.push(filename);
+        handles.set('write', '');
+        sftp.handle(id, Buffer.from('write'));
+      } else sftp.status(id, NO_SUCH_FILE);
+    });
+    sftp.on('READ', (id, handle, offset, length) => {
+      const content = handles.get(handle.toString()) ?? '';
+      const bytes = Buffer.from(content);
+      if (offset >= bytes.length) return sftp.status(id, EOF);
+      sftp.data(id, bytes.subarray(offset, offset + length));
+    });
+    sftp.on('WRITE', (id) => sftp.status(id, OK));
+    sftp.on('CLOSE', (id) => sftp.status(id, OK));
+    sftp.on('SETSTAT', (id) => sftp.status(id, OK));
+    sftp.on('REMOVE', (id, path) => {
+      unlinked.push(path);
+      sftp.status(id, OK);
+    });
+  });
+  await service.open({ ...sshd, port: fake.port }, { id: 'raced-save' });
+  const answer = await saveBytes('/x/a.txt', encoder.encode('mine'), {
+    version: createHash('sha256').update('first').digest('hex'),
+    lineEnding: 'lf',
+    bom: '0',
+  }, 'raced-save');
+  expect(answer.status).toBe(400);
+  expect(answer.body.error).toEqual({ code: 'CONFLICT', message: 'a.txt changed on the server while it was being saved.' });
+  expect(written).toHaveLength(1);
+  expect(written[0]).toMatch(/^\/x\/\.remote-ssh-/);
+  expect(unlinked).toEqual(written);
+  fake.stop();
+});
+
+test('saving into a folder without permission says so and leaves the file alone', async () => {
+  const before = content('/etc/hostname');
+  const file = (await read('/etc/hostname')).body;
+  if (file.kind !== 'text') throw new Error('not text');
+  const answer = await saveBytes('/etc/hostname', encoder.encode('changed'), { version: file.version, lineEnding: file.lineEnding, bom: file.hasBom ? '1' : '0' });
+  expect(answer.status).toBe(400);
+  expect(answer.body.error?.code).toBe('DENIED');
+  expect(content('/etc/hostname')).toBe(before);
 });
 
 test('a name that means another place is refused by rename, new folder, new file and delete', async () => {
@@ -383,7 +539,7 @@ test('what cannot be deleted stays, the rest goes, and the message says that ite
 test('a delete can be cancelled, is the only job, and holds back new names', async () => {
   const proxy = await startProxy(sshd.port);
   await service.open({ ...sshd, port: proxy.port }, { id: 'far' });
-  const folder = scene('cancelled', 'mkdir tree && cd tree && seq 3000 | xargs touch');
+  const folder = scene('cancelled', 'printf x > mine.txt && mkdir tree && cd tree && seq 3000 | xargs touch');
   // The same account saved a second time reaches the same files.
   await service.open({ ...sshd, port: proxy.port }, { id: 'twin' });
   // Held while most of the folder is still to be read.
@@ -396,6 +552,10 @@ test('a delete can be cancelled, is the only job, and holds back new names', asy
   expect((await change('file', { folder, name: 'b' }, 'far')).body.error).toEqual(busy);
   expect((await change('folder', { folder, name: 'b' }, 'twin')).body.error).toEqual(busy);
   expect((await change('file', { folder, name: 'b' }, 'twin')).body.error).toEqual(busy);
+  const heldFile = (await read(`${folder}/mine.txt`)).body;
+  if (heldFile.kind !== 'text') throw new Error('not text');
+  const heldSave = await saveBytes(`${folder}/mine.txt`, encoder.encode('x'), { version: heldFile.version, lineEnding: heldFile.lineEnding, bom: '0' });
+  expect(heldSave.body.error).toEqual(busy);
   expect((await change('delete', { folder, name: 'tree', kind: 'folder' })).body.error?.code).toBe('BUSY');
   await service.post('/transfer/cancel', { id: body.transfer });
   expect((await service.post<State>('/state', { directory: null })).body.transfer).toMatchObject({ status: 'failed', message: 'Deleting tree was cancelled, so some items in tree may remain.', canRetry: false });

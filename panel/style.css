@@ -67,6 +67,10 @@ svg {
   color: var(--oc-error-text);
 }
 
+.unsaved {
+  color: var(--oc-warning-text);
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .spinning {
     animation: spin 1s linear infinite;
@@ -886,7 +890,8 @@ button.oc-sdk-btn.icon-button:disabled,
   font-weight: 600;
 }
 
-.file-header > .muted {
+.file-header > .muted,
+.file-header > .unsaved {
   flex: none;
   font-size: var(--text-micro);
 }
@@ -908,6 +913,21 @@ button.oc-sdk-btn.icon-button:disabled,
   text-overflow: ellipsis;
 }
 
+.file-buttons {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: calc(6rem / 14);
+}
+
+.file-save-error {
+  flex: none;
+  padding: calc(6rem / 14) calc(12rem / 14);
+  border-bottom: 1px solid var(--edge);
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
+}
+
 .file-text {
   display: flex;
   flex: 1;
@@ -921,6 +941,41 @@ button.oc-sdk-btn.icon-button:disabled,
   margin: 0;
   padding: calc(8rem / 14) calc(12rem / 14);
   font-family: var(--oc-mono);
+}
+
+.file-edit {
+  align-items: stretch;
+  overflow: hidden;
+}
+
+.file-edit .file-numbers {
+  position: static;
+  flex: none;
+  overflow: hidden;
+}
+
+.file-area {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: calc(8rem / 14) calc(12rem / 14);
+  border: 0;
+  outline: 0;
+  resize: none;
+  background: transparent;
+  color: inherit;
+  font-family: var(--oc-mono);
+  font-size: inherit;
+  line-height: inherit;
+  white-space: pre;
+  overflow: auto;
+  tab-size: 4;
+}
+
+.file-area:focus-visible {
+  outline: 1px solid var(--oc-primary);
+  outline-offset: -1px;
 }
 
 /* They stay in sight while the text scrolls sideways. */

@@ -1,6 +1,7 @@
+import { createHash, randomBytes } from 'node:crypto';
 import { posix } from 'node:path';
 import type { Client, FileEntryWithStats, SFTPWrapper, Stats } from 'ssh2';
-import type { FileAnswer, FileEntry, FilesRequest, ListAnswer, NameRequest, RenameRequest, StoredServer } from '../contract.ts';
+import type { FileAnswer, FileEntry, FileSaveAnswer, FileSaveQuery, FilesRequest, LineEnding, ListAnswer, NameRequest, RenameRequest, StoredServer } from '../contract.ts';
 import { entryOf } from './connections.ts';
 import { messageOf, ServiceError } from './errors.ts';
 import { findServer } from './store.ts';
@@ -9,8 +10,12 @@ import { findServer } from './store.ts';
 const DEADLINE = 15_000;
 const MAX_ENTRIES = 5000;
 const MAX_FILE = 1_048_576;
+const WRITE_CHUNK = 32_768;
 // As many requests as OpenSSH's own client keeps running.
 const MAX_STATS = 64;
+const hashOf = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+/** A hidden file beside the target, which is renamed over it only when complete. */
+export const partName = () => `.remote-ssh-${randomBytes(8).toString('hex')}`;
 
 const names = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
@@ -64,25 +69,154 @@ export async function readRemoteFile({ id, path }: FilesRequest): Promise<FileAn
     const stats = await ask<Stats>((done) => sftp.stat(path, done));
     // Opening a pipe or a device could wait for ever.
     if (!stats.isFile()) throw new ServiceError('FAILED', `${path} is not a regular file, so it cannot be opened.`);
-    if (stats.size > MAX_FILE) return { path, size: stats.size, kind: 'large' };
-    const handle = await ask<Buffer>((done) => sftp.open(path, 'r', done));
-    // The server's size is not trusted. One byte more than fits tells that a file is too large.
-    const buffer = Buffer.allocUnsafe(MAX_FILE + 1);
-    let length = 0;
-    try {
-      while (length < buffer.length) {
-        const count = await ask<number>((done) => sftp.read(handle, buffer, length, buffer.length - length, length, done));
-        if (!count) break;
-        length += count;
-      }
-    } finally {
-      sftp.close(handle, () => {});
-    }
-    if (length > MAX_FILE) return { path, size: length, kind: 'large' };
-    const bytes = buffer.subarray(0, length);
+    const raw = await readWholeFile(sftp, path, stats.size);
+    if ('largeSize' in raw) return { path, size: raw.largeSize, kind: 'large' };
+    const { bytes } = raw;
     const text = bytes.subarray(0, 8000).includes(0) ? null : decode(bytes);
-    return text === null ? { path, size: length, kind: 'binary' } : { path, size: length, kind: 'text', text };
+    if (text === null) return { path, size: bytes.length, kind: 'binary' };
+    return { path, size: bytes.length, kind: 'text', text, version: hashOf(bytes), lineEnding: lineEndingOf(text), hasBom: hasBomOf(bytes) };
   });
+}
+
+type RawRead = { bytes: Buffer } | { largeSize: number };
+
+/** The server's size is not trusted. One byte more than fits tells that a file is too large. */
+async function readWholeFile(sftp: SFTPWrapper, path: string, namedSize: number): Promise<RawRead> {
+  if (namedSize > MAX_FILE) return { largeSize: namedSize };
+  const handle = await ask<Buffer>((done) => sftp.open(path, 'r', done));
+  const buffer = Buffer.allocUnsafe(MAX_FILE + 1);
+  let length = 0;
+  try {
+    while (length < buffer.length) {
+      const count = await ask<number>((done) => sftp.read(handle, buffer, length, buffer.length - length, length, done));
+      if (!count) break;
+      length += count;
+    }
+  } finally {
+    sftp.close(handle, () => {});
+  }
+  return length > MAX_FILE ? { largeSize: length } : { bytes: buffer.subarray(0, length) };
+}
+
+const hasBomOf = (bytes: Buffer) => bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+
+function lineEndingOf(text: string): LineEnding {
+  const withoutCrlf = text.replaceAll('\r\n', '');
+  const crlf = (text.length - withoutCrlf.length) / 2;
+  const cr = withoutCrlf.match(/\r/g)?.length ?? 0;
+  const lf = withoutCrlf.match(/\n/g)?.length ?? 0;
+  if ([crlf, cr, lf].filter((count) => count > 0).length > 1) return 'mixed';
+  if (crlf > 0) return 'crlf';
+  if (cr > 0) return 'cr';
+  if (lf > 0) return 'lf';
+  return 'none';
+}
+
+let isSaving = false;
+export const isSavingFile = () => isSaving;
+
+type RegularFile = { target: string; stats: Stats };
+
+async function resolveRegular(sftp: SFTPWrapper, path: string, notFound: string, notRegular: string): Promise<RegularFile> {
+  const entry = await lookUp(sftp, 'lstat', path);
+  if (!entry) throw new ServiceError('NOT_FOUND', notFound);
+  let target = path;
+  let stats = entry;
+  if (entry.isSymbolicLink()) {
+    target = await ask<string>((done) => sftp.realpath(path, done)).catch((error) => {
+      if (statusOf(error) === 2) throw new ServiceError('NOT_FOUND', notFound);
+      throw error;
+    });
+    const found = await lookUp(sftp, 'stat', target);
+    if (!found) throw new ServiceError('NOT_FOUND', notFound);
+    stats = found;
+  }
+  if (!stats.isFile()) throw new ServiceError('FAILED', notRegular);
+  return { target, stats };
+}
+
+/**
+ * Replaces an existing regular file with the edited UTF-8 text. It writes a hidden file beside the target, sets
+ * the target's permissions on it, checks that the target did not change meanwhile, then renames it over the target
+ * in one step. The original stays as it was on any failure before the rename.
+ */
+export async function saveRemoteFile({ id, path, version, lineEnding, bom, overwrite }: FileSaveQuery, body: Buffer): Promise<FileSaveAnswer> {
+  if (isSaving) throw new ServiceError('BUSY', 'Wait until the other save ends.');
+  const name = posix.basename(path);
+  requireExact(path);
+  if (body.length > MAX_FILE) throw new ServiceError('FAILED', `${name} is larger than 1 MB, so it cannot be saved here.`);
+  let incoming: string;
+  try {
+    // A leading byte order mark typed in the editor belongs to the text; the file's own BOM is added below.
+    incoming = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(body);
+  } catch {
+    throw new ServiceError('BAD_REQUEST', 'The text is not valid UTF-8.');
+  }
+  // A text box always holds Unix line breaks. The file's own style is put back before it is written.
+  const normalized = incoming.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+  const isOverwrite = overwrite === '1';
+  isSaving = true;
+  try {
+    return await withSftp(findServer(id), { verb: 'write', noun: 'file', path }, async (sftp) => {
+      const missing = `${name} is no longer on the server.`;
+      const notRegular = `${name} is not a regular file, so it cannot be saved here.`;
+      const first = await resolveRegular(sftp, path, missing, notRegular);
+      let savedEnding: 'lf' | 'crlf' | 'none';
+      let savedBom: boolean;
+      if (isOverwrite) {
+        savedEnding = lineEnding;
+        savedBom = bom === '1';
+      } else {
+        const current = await readWholeFile(sftp, first.target, first.stats.size);
+        if ('largeSize' in current) throw new ServiceError('CONFLICT', `${name} changed on the server since you opened it.`);
+        if (hashOf(current.bytes) !== version) throw new ServiceError('CONFLICT', `${name} changed on the server since you opened it.`);
+        const decoded = decode(current.bytes);
+        if (decoded === null) throw new ServiceError('FAILED', `${name} is not UTF-8 text, so it cannot be saved here.`);
+        const ending = lineEndingOf(decoded);
+        if (ending === 'mixed' || ending === 'cr') throw new ServiceError('FAILED', `${name} has line endings that cannot be preserved here.`);
+        savedEnding = ending;
+        savedBom = hasBomOf(current.bytes);
+      }
+      const eol = savedEnding === 'crlf' ? '\r\n' : '\n';
+      const output = Buffer.from(`${savedBom ? '\uFEFF' : ''}${normalized.replaceAll('\n', eol)}`, 'utf8');
+      if (output.length > MAX_FILE) throw new ServiceError('FAILED', `${name} is larger than 1 MB, so it cannot be saved here.`);
+      const mode = first.stats.mode & 0o7777;
+      const part = posix.join(posix.dirname(first.target), partName());
+      let isCreated = false;
+      let isPlaced = false;
+      try {
+        const handle = await ask<Buffer>((done) => sftp.open(part, 'wx', mode, done));
+        isCreated = true;
+        try {
+          for (let offset = 0; offset < output.length; offset += WRITE_CHUNK) {
+            const length = Math.min(WRITE_CHUNK, output.length - offset);
+            await ask<void>((done) => sftp.write(handle, output, offset, length, offset, (error) => done(error, undefined)));
+          }
+        } finally {
+          sftp.close(handle, () => {});
+        }
+        await ask<void>((done) => sftp.chmod(part, mode, (error) => done(error, undefined)));
+        if (!isOverwrite) {
+          const changed = `${name} changed on the server while it was being saved.`;
+          const last = await resolveRegular(sftp, path, changed, changed);
+          if (last.target !== first.target) throw new ServiceError('CONFLICT', changed);
+          const again = await readWholeFile(sftp, last.target, last.stats.size);
+          if ('largeSize' in again || hashOf(again.bytes) !== version) throw new ServiceError('CONFLICT', changed);
+        }
+        await ask<void>((done) => sftp.ext_openssh_rename(part, first.target, (error) => done(error, undefined))).catch((error) => {
+          if (!messageOf(error).includes('does not support this extended request')) throw error;
+          throw new ServiceError('FAILED', 'This server cannot replace a file in one step, so the file was not saved.');
+        });
+        isPlaced = true;
+      } catch (error) {
+        if (isCreated && !isPlaced) await ask<void>((done) => sftp.unlink(part, (error) => done(error, undefined))).catch(() => {});
+        throw error;
+      }
+      return { version: hashOf(output), size: output.length };
+    });
+  } finally {
+    isSaving = false;
+  }
 }
 
 function decode(bytes: Buffer): string | null {
@@ -165,7 +299,7 @@ export function ask<Value>(start: (done: (error: Error | null | undefined, value
   return new Promise((resolve, reject) => start((error, value) => (error ? reject(error) : resolve(value))));
 }
 
-type Task = { verb: 'list' | 'read' | 'rename' | 'add a folder in' | 'add a file in'; noun: 'folder' | 'file' | 'file or folder'; path: string };
+type Task = { verb: 'list' | 'read' | 'write' | 'rename' | 'add a folder in' | 'add a file in'; noun: 'folder' | 'file' | 'file or folder'; path: string };
 type SftpHolder = { client: Client | null; sftp: Promise<SFTPWrapper> | null };
 
 /** Runs on the connection's SFTP channel, with one deadline for all its steps. */
@@ -234,7 +368,10 @@ function explain(error: unknown, { user, host }: Pick<StoredServer, 'host' | 'us
   if (error instanceof ServiceError) return error;
   const status = statusOf(error);
   if (status === 2) return new ServiceError('NOT_FOUND', `There is no ${noun} at ${path}.`);
-  if (status === 3) return new ServiceError('DENIED', `The user ${user} is not allowed to ${verb === 'list' || verb === 'read' ? 'read it' : 'change this folder'}.`);
+  if (status === 3) {
+    if (verb === 'write') return new ServiceError('DENIED', `The user ${user} is not allowed to save ${path}.`);
+    return new ServiceError('DENIED', `The user ${user} is not allowed to ${verb === 'list' || verb === 'read' ? 'read it' : 'change this folder'}.`);
+  }
   if (status !== undefined) return new ServiceError('FAILED', `Could not ${verb} ${path}. ${messageOf(error)}`);
   if (messageOf(error).includes('subsystem')) return new ServiceError('FAILED', `${host} does not offer access to files (SFTP).`);
   // Such as when another request ran late and took the channel with it.

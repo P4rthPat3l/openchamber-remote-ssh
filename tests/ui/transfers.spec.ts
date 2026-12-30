@@ -262,8 +262,8 @@ test('the project folder has a shortcut, and a row menu reads, copies and opens'
   await page.getByTestId('files-menu-copy-button').click();
   expect(await page.evaluate(() => window.harness.clipboard)).toEqual(['/tmp/up/a.txt']);
   await row(page, 'a.txt').click({ button: 'right' });
-  await page.getByTestId('files-menu-read-button').click();
-  await expect(page.getByTestId('file-content')).toHaveText('hello');
+  await page.getByTestId('files-menu-edit-button').click();
+  await expect(page.getByTestId('file-editor-input')).toHaveValue('hello');
   await page.getByTestId('file-back-button').click();
 
   // The focused row's buttons are reached with Tab.

@@ -4,6 +4,7 @@ import {
   connectRequest,
   deleteRequest,
   downloadRequest,
+  fileSaveQuery,
   filesRequest,
   inputRequest,
   keyRequest,
@@ -32,7 +33,7 @@ import {
 import { connect, disconnect, entryOf, forgetConnection, NOT_DELETED, NOT_SAVED, openShellOf, shellOf, trust } from './connections.ts';
 import { messageOf, ServiceError } from './errors.ts';
 import { announceState } from './events.ts';
-import { createFile, createFolder, listFolder, readRemoteFile, renameItem } from './files.ts';
+import { createFile, createFolder, listFolder, readRemoteFile, renameItem, saveRemoteFile } from './files.ts';
 import { addFolder, listLocal } from './local.ts';
 import { closeProbe, listProbe, startProbe, trustFromProbe } from './probe.ts';
 import { projectOf } from './project.ts';
@@ -40,7 +41,7 @@ import { canSaveSecrets, clearSecret, storeSecret } from './secrets.ts';
 import { readHosts, readKey, readKeys } from './ssh-config.ts';
 import { changeServers, findServer, isSameTarget, readServers } from './store.ts';
 import { endOf, readShell, resizeShell, writeShell } from './terminal.ts';
-import { cancelTransfer, checkUpload, dismissTransfer, forgetTransfer, readTransfer, requireNoDelete, retryTransfer, startDelete, startDownload, startUpload, uploadPart } from './transfers.ts';
+import { cancelTransfer, checkUpload, dismissTransfer, forgetTransfer, readTransfer, requireNoDelete, requireNoTransfer, retryTransfer, startDelete, startDownload, startUpload, uploadPart } from './transfers.ts';
 
 const port = Number(process.env.OPENCHAMBER_SERVICE_PORT);
 const token = process.env.OPENCHAMBER_SERVICE_TOKEN;
@@ -130,6 +131,12 @@ const routes = new Map<string, (body: unknown, query: URLSearchParams) => unknow
   ['/disconnect', (body) => disconnect(serverRequest.parse(body).id)],
   ['/files/list', (body) => listFolder(filesRequest.parse(body))],
   ['/files/read', (body) => readRemoteFile(filesRequest.parse(body))],
+  ['/files/save', (body, query) => {
+    if (!Buffer.isBuffer(body)) throw new ServiceError('BAD_REQUEST', 'The file is sent as bytes.');
+    const request = fileSaveQuery.parse(Object.fromEntries(query));
+    requireNoTransfer();
+    return saveRemoteFile(request, body);
+  }],
   ['/files/rename', (body) => {
     const request = renameRequest.parse(body);
     requireNoDelete(request.id);

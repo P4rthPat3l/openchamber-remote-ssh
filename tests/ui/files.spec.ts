@@ -111,24 +111,20 @@ test('the list stays while another loads, and a late answer is dropped', async (
   await expect(path(page)).toHaveValue('/srv/files/empty');
 });
 
-test('read a file and come back to the same place', async ({ page }) => {
+test('open a text file ready to edit and come back to the same place', async ({ page }) => {
   await page.setViewportSize({ width: 392, height: 420 });
   await openFiles(page, 'reader');
   await row(page, 'long.log').scrollIntoViewIfNeeded();
   const before = await scrolled(page);
   expect(before).toBeGreaterThan(0);
   await row(page, 'long.log').click();
-  await expect(page.getByTestId('file-reader')).toContainText('Read only');
+  await expect(page.getByTestId('file-status')).toHaveText('Saved');
   await expect(page.getByTestId('file-reader')).toContainText('/srv/files');
-  await expect(page.getByTestId('file-content')).toContainText('entry 400');
+  const editor = page.getByTestId('file-editor-input');
+  await expect(editor).toHaveValue(/entry 1\nentry 2\n[\s\S]*entry 400/);
   await expect(page.locator('.file-numbers')).toHaveText(/^1\n2\n[\s\S]*\n400$/);
-  // Only the text is selected, so only the text is copied.
-  const selected = await page.getByTestId('file-text').evaluate((text) => {
-    getSelection()?.selectAllChildren(text);
-    return getSelection()?.toString();
-  });
-  expect(selected).toContain('entry 1\nentry 2\n');
-  expect(selected).not.toMatch(/^1$/m);
+  // Line numbers stand beside the text, never in it.
+  expect(await editor.inputValue()).not.toMatch(/^1$/m);
   await expect(page.getByTestId('file-back-button')).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(page.getByTestId('file-reader')).toBeHidden();
@@ -245,7 +241,7 @@ test('a folder that arrives while a file is open does not move the list behind i
   });
   await row(page, 'sub').click();
   await row(page, 'notes.txt').click();
-  await expect(page.getByTestId('file-content')).toContainText('first line');
+  await expect(page.getByTestId('file-editor-input')).toHaveValue(/first line/);
   const late = page.waitForResponse('**/service/files/list');
   release();
   await (await late).finished();

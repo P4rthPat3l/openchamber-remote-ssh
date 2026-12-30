@@ -64,7 +64,7 @@ test('add a server, connect, open, rename and delete a file with the keyboard on
 
   await tabTo(page, 'files-row-0');
   await page.keyboard.press('Enter');
-  await expect(page.getByTestId('file-content')).toHaveText('hello');
+  await expect(page.getByTestId('file-editor-input')).toHaveValue('hello');
   await expect(page.getByTestId('file-back-button')).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(page.getByTestId('files-row-0')).toBeFocused();

@@ -41,9 +41,11 @@ type Props = {
   /** Where to start. */
   folder: string;
   onFolder: (path: string) => void;
+  /** The open file with changes not yet on the server, or null. */
+  onDirtyChange?: (name: string | null) => void;
 };
 
-export function FilesView({ host, serverId, serverName, isConnected, transfer, directory, folder, onFolder }: Props) {
+export function FilesView({ host, serverId, serverName, isConnected, transfer, directory, folder, onFolder, onDirtyChange }: Props) {
   const [list, setList] = useState<ListAnswer>();
   const [failed, setFailed] = useState<{ path: string; message: string }>();
   const [isLoading, setIsLoading] = useState(false);
@@ -223,7 +225,7 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
         ...(entry.kind === 'folder' ? [{ id: 'open', label: 'Open', onPick: () => open(entry, index) }] : []),
         ...(entry.kind === 'file'
           ? [
-              { id: 'read', label: 'Read', onPick: () => open(entry, index) },
+              { id: 'edit', label: 'Edit', onPick: () => open(entry, index) },
               { id: 'download', label: 'Download', disabledReason: busy, onPick: () => save(entry, list.path) },
             ]
           : []),
@@ -385,7 +387,24 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
         )}
       </div>
       {file ? (
-        <FileReader host={host} serverId={serverId} folder={file.folder} entry={file.entry} onBack={() => setFile(undefined)} onDownload={() => save(file.entry, file.folder)} downloadRefusal={busy} />
+        <FileReader
+          host={host}
+          serverId={serverId}
+          folder={file.folder}
+          entry={file.entry}
+          onBack={() => setFile(undefined)}
+          onDownload={() => save(file.entry, file.folder)}
+          downloadRefusal={busy}
+          saveRefusal={busy}
+          onDirtyChange={onDirtyChange}
+          onSaved={(size) =>
+            setList((current) =>
+              current
+                ? { ...current, entries: current.entries.map((entry) => (entry.name === file.entry.name ? { ...entry, size } : entry)) }
+                : current,
+            )
+          }
+        />
       ) : null}
       {menu ? <ContextMenu testId="files-menu" at={menu} onClose={closeMenu} /> : null}
       {saving ? <SaveDialog host={host} serverId={serverId} path={saving.path} name={saving.name} directory={directory} onClose={() => setSaving(undefined)} /> : null}

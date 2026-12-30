@@ -23,7 +23,7 @@ An OpenChamber extension that adds an SSH terminal and file browser to the right
 | Servers | Add, edit, group and remove saved servers. Hosts from `~/.ssh/config` are suggested while you type. A server can be shown in one project or in All projects. |
 | Connection test | Test the host, sign-in and key from the form, and pick a remote folder, before saving. A new host asks you to trust its fingerprint before any password is sent. |
 | Terminal | Open a full interactive shell in the server's folder. It keeps running when you leave the panel or reload the window. Ctrl+F searches the scrollback. |
-| Files | Browse folders, read text files, rename, create files and folders, and delete. Hidden files are listed, folders first. |
+| Files | Browse folders, edit and save text files, rename, create files and folders, and delete. Hidden files are listed, folders first. |
 | Transfers | Upload files by button or drag and drop. Download asks where to save, starting in Downloads or the last folder used. |
 
 ## Use
@@ -54,8 +54,12 @@ Mistakes are checked when you press Save and shown under each field.
 ### Files
 
 - Files starts in the server's folder. Type a path to move, or open folders and files in the list. Folders come first, then files, both by name. Hidden files are listed.
-- Press a text file to read it. Files up to 1 MB open in the reader. Larger or non-text files show their size and a Download action.
-- The row menu has Rename, Copy path and Delete from server. Files also have Read and Download. Folders have Open.
+- Press a text file up to 1 MB to edit it, with line numbers. Larger or non-text files show their size and a Download action.
+- Press Save or Ctrl+S, Cmd+S on a Mac, to write changes back. Save is off until something changes. The new file replaces the old one in one step and keeps its permissions, its CRLF or LF line endings, and a UTF-8 BOM. Mixed line endings and old Mac line endings open read-only, because saving would change lines you did not touch.
+- If the file changed on the server since you opened it, Save does not overwrite it silently. Reload discards your changes and opens the newer copy, Overwrite replaces the server copy with yours, or Keep editing leaves both alone. A file deleted on the server is not recreated.
+- Leaving the file, the server, disconnecting, reconnecting, removing the server or closing the window with unsaved changes asks first.
+- Saving waits while an upload, download or delete runs.
+- The row menu has Rename, Copy path and Delete from server. Files also have Edit and Download. Folders have Open.
 - Upload files with the button above the list, or drop them on it. A file with the same name is replaced only after you agree.
 - Download asks where to save each time. It starts in Downloads, then at the last folder you used, and can create a new folder there.
 - A new download gets the permissions the file has on the server, so a private file stays private. You can always read and write it.
@@ -76,7 +80,6 @@ Mistakes are checked when you press Save and shown under each field.
 
 This release is manual only: the extension gives agents no tools and sends nothing to a chat. Planned additions, in rough order:
 
-- Edit a remote file and save it back.
 - SSH agent and jump hosts.
 - More than one terminal for a server.
 - macOS and Windows.
@@ -110,13 +113,15 @@ Remote SSH has no analytics and no server of its own. It contacts a server only 
 - No jump hosts, SSH agent or second sign-in code.
 - Test connection and Browse folders give up after 8 seconds. A saved password or passphrase that cannot be read in 3 seconds is asked for in the form for that test. A test does not save anything.
 - One terminal for each server.
-- A text file up to 1 MB opens to read. Files are not edited.
+- A text file up to 1 MB opens to read and edit. A save that would grow it beyond 1 MB is refused.
 - A folder shows its first 5,000 items.
 - Folders are not uploaded or downloaded.
-- One upload, download or delete runs at a time.
-- A file whose name is not valid UTF-8 cannot be renamed or deleted from the panel. Use the terminal.
-- A dropped connection during an upload can leave a hidden file whose name starts with `.remote-ssh-` on the server.
+- One upload, download, delete or save runs at a time.
+- A file whose name is not valid UTF-8 cannot be renamed, deleted or saved from the panel. Use the terminal.
+- A dropped connection during an upload or save can leave a hidden file whose name starts with `.remote-ssh-` on the server.
 - SFTP cannot hold a folder open against changes. If another program swaps a folder for a link in the moment between the check and a removal, the delete can follow it. Do not delete a folder that another user can write to and might change.
+- SFTP cannot compare and replace a file in one atomic step. A save checks the file before and after writing its hidden copy. If another program changes the file in the moment between the last check and the rename, the save can still replace that change. Do not edit a file another user is writing to.
+- Unsaved changes stay in the open panel only. Reloading or leaving the OpenChamber page asks the browser first where it allows that, but switching to another project or closing the panel from the host can discard them.
 
 ## Development
 

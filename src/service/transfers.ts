@@ -8,7 +8,7 @@ import { entryOf } from './connections.ts';
 import { deleteItem } from './delete.ts';
 import { messageOf, ServiceError } from './errors.ts';
 import { announceState } from './events.ts';
-import { ask, lookUp, openSftp, requireExact, statusOf, withSftp } from './files.ts';
+import { ask, isSavingFile, lookUp, openSftp, partName, requireExact, statusOf, withSftp } from './files.ts';
 import { inTime, isFolder } from './local.ts';
 import { shortenHome } from './ssh-config.ts';
 import { dataFolder, findServer, isSameTarget, saveLastFolder } from './store.ts';
@@ -58,7 +58,6 @@ const stagedPath = ({ transfer }: Job, index: number) => join(uploads, `${transf
 mkdirSync(uploads, { recursive: true, mode: 0o700 });
 for (const name of readdirSync(uploads)) rmSync(join(uploads, name), { recursive: true, force: true });
 
-const partName = () => `.remote-ssh-${randomBytes(8).toString('hex')}`;
 const codeOf = (error: unknown) => (error instanceof Error && 'code' in error ? error.code : undefined);
 const newTransfer = (server: StoredServer) => ({ id: randomBytes(8).toString('hex'), serverId: server.id, serverName: server.name, done: 0, index: 0, status: 'running' as const, message: '' });
 const isStaged = ({ staged, size }: UploadFile) => staged === size;
@@ -91,11 +90,18 @@ function requireConnection(serverId: string) {
 }
 
 function requireIdle() {
+  if (isSavingFile()) throw new ServiceError('BUSY', 'Wait until the file is saved.');
   if (job?.transfer.status === 'running') throw new ServiceError('BUSY', 'Another upload, download or delete is running. Wait until it ends.');
+}
+
+/** Nothing else that moves files may start while a transfer runs. */
+export function requireNoTransfer() {
+  if (job?.transfer.status === 'running') throw new ServiceError('BUSY', `Wait until the ${job.transfer.kind} ends.`);
 }
 
 /** A new name would lead a running delete to other items than the ones that were confirmed. */
 export function requireNoDelete(serverId: string) {
+  if (isSavingFile()) throw new ServiceError('BUSY', 'Wait until the file is saved.');
   // The same account may be saved twice, and both reach the same files.
   if (job?.kind === 'delete' && job.transfer.status === 'running' && isSameTarget(findServer(job.transfer.serverId), findServer(serverId))) {
     throw new ServiceError('BUSY', 'Wait until the delete ends.');

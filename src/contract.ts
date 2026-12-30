@@ -68,6 +68,15 @@ export const uploadRequest = z.object({
 });
 /** Stands in the URL, because the body is the part itself. */
 export const partQuery = z.object({ transfer: id, file: z.coerce.number().int().min(0), offset: z.coerce.number().int().min(0) });
+/** The body of `/files/save` is the UTF-8 text with Unix line breaks. */
+export const fileSaveQuery = z.object({
+  id,
+  path: z.string().startsWith('/'),
+  version: z.string().regex(/^[0-9a-f]{64}$/),
+  lineEnding: z.enum(['lf', 'crlf', 'none']),
+  bom: z.enum(['0', '1']),
+  overwrite: z.enum(['0', '1']).default('0'),
+});
 export const localRequest = z.object({ folder: z.string().nullable() });
 export const localFolderRequest = z.object({ folder: z.string().startsWith('/'), name: fileName });
 export const downloadRequest = z.object({ id, path: z.string(), folder: z.string().startsWith('/'), isReplacing: z.boolean() });
@@ -96,6 +105,8 @@ export type DeleteRequest = z.infer<typeof deleteRequest>;
 export type UploadCheckRequest = z.infer<typeof uploadCheckRequest>;
 export type UploadRequest = z.infer<typeof uploadRequest>;
 export type PartQuery = z.infer<typeof partQuery>;
+export type FileSaveQuery = z.infer<typeof fileSaveQuery>;
+export type FileSaveAnswer = { version: string; size: number };
 export type DownloadRequest = z.infer<typeof downloadRequest>;
 export type LocalFolderRequest = z.infer<typeof localFolderRequest>;
 export type ReadRequest = z.infer<typeof readRequest>;
@@ -177,7 +188,11 @@ export type KeyAnswer = { key: KnownKey | null };
 export type FileEntry = { name: string; kind: 'folder' | 'file' | 'other'; isLink: boolean; size: number; modifiedAt: number };
 /** `path` is absolute. `more` counts the entries left out of a long folder. */
 export type ListAnswer = { path: string; entries: FileEntry[]; more: number };
-export type FileAnswer = { path: string; size: number } & ({ kind: 'text'; text: string } | { kind: 'large' | 'binary' });
+export type LineEnding = 'lf' | 'crlf' | 'cr' | 'mixed' | 'none';
+export type FileAnswer = { path: string; size: number } & (
+  | { kind: 'text'; text: string; version: string; lineEnding: LineEnding; hasBom: boolean }
+  | { kind: 'large' | 'binary' }
+);
 
 /** `seen` is how far any window had read before. */
 export type ReadAnswer = { from: number; data: string; seen: number };
@@ -185,5 +200,5 @@ export type ReadAnswer = { from: number; data: string; seen: number };
 /** What the service announces under the topic `changed`: the new `end` of each shell by server id. */
 export type ChangedEvent = { terminals: Record<string, number>; isStateChanged: boolean };
 
-export type ErrorCode = 'BAD_FIELD' | 'BAD_REQUEST' | 'BAD_STORE' | 'BUSY' | 'EXISTS' | 'NOT_FOUND' | 'DENIED' | 'TIMEOUT' | 'STALE' | 'FAILED';
+export type ErrorCode = 'BAD_FIELD' | 'BAD_REQUEST' | 'BAD_STORE' | 'BUSY' | 'CONFLICT' | 'EXISTS' | 'NOT_FOUND' | 'DENIED' | 'TIMEOUT' | 'STALE' | 'FAILED';
 export type ErrorAnswer = { error: { code: ErrorCode; message: string; fields?: Record<string, string> } };

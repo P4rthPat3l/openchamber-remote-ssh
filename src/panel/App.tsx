@@ -27,6 +27,8 @@ export function App({ host }: { host: Host }) {
   const [closeMenu] = useState(() => () => setMenu(undefined));
   const [removing, setRemoving] = useState<Server>();
   const [disconnecting, setDisconnecting] = useState<Server>();
+  const [dirtyFile, setDirtyFile] = useState<string | null>(null);
+  const [guarding, setGuarding] = useState<{ body: string; label: string; action: () => void }>();
   // An open menu keeps the functions it was made with, and a job may start after it opened.
   const latestTransfer = useRef<Transfer | null>(null);
 
@@ -108,19 +110,40 @@ export function App({ host }: { host: Host }) {
   };
   const disconnect = (server: Server) => void run('/disconnect', { id: server.id });
   const edit = (server: Server) => setView({ name: 'form', isForProject: server.project !== null, server });
-  const openMenu: OpenMenu = (server, at) =>
-    setMenu({
+  const unsavedFor = (server: Server) => (openServer?.id === server.id ? dirtyFile : null);
+  const openMenu: OpenMenu = (server, at) => {
+    const dirty = unsavedFor(server);
+    return setMenu({
       ...at,
       items: [
-        { id: 'edit', label: 'Edit server', onPick: () => edit(server) },
+        {
+          id: 'edit',
+          label: 'Edit server',
+          onPick: () =>
+            dirty
+              ? setGuarding({
+                  body: `Editing ${server.name} closes its open files. Your unsaved changes to ${dirty} will be lost.`,
+                  label: 'Discard and edit',
+                  action: () => edit(server),
+                })
+              : edit(server),
+        },
         { id: 'copy', label: 'Copy SSH command', onPick: () => void copy(host, sshCommand(server)) },
-        ...(['connecting', 'connected'].includes(server.connection.status) ? [{ id: 'disconnect', label: 'Disconnect', onPick: () => (stoppedBy(server) ? setDisconnecting(server) : disconnect(server)) }] : []),
+        ...(['connecting', 'connected'].includes(server.connection.status)
+          ? [{ id: 'disconnect', label: 'Disconnect', onPick: () => (stoppedBy(server) || dirty ? setDisconnecting(server) : disconnect(server)) }]
+          : []),
         { id: 'remove', label: 'Remove server', isDestructive: true, onPick: () => setRemoving(server) },
       ],
     });
+  };
   const stopping = disconnecting && stoppedBy(disconnecting);
+  const unsavedDisconnecting = disconnecting && unsavedFor(disconnecting);
   // The job ended while the question was open, so there is nothing left to ask.
-  if (disconnecting && !stopping) setDisconnecting(undefined);
+  if (disconnecting && !stopping && !unsavedDisconnecting) setDisconnecting(undefined);
+  const disconnectingText =
+    disconnecting && (stopping || unsavedDisconnecting)
+      ? `${stopping ? (stopping.kind === 'delete' ? `Disconnecting from ${disconnecting.name} stops deleting ${stopping.name}. What is deleted already stays deleted.` : `Disconnecting from ${disconnecting.name} stops ${stopping.name}.`) : `Disconnecting from ${disconnecting.name} closes the connection.`}${unsavedDisconnecting ? ` Your unsaved changes to ${unsavedDisconnecting} will be lost.` : ''}`
+      : '';
   return (
     <div className="app">
       {shown.name === 'form' ? (
@@ -149,27 +172,42 @@ export function App({ host }: { host: Host }) {
           onBack={() => setView({ name: 'list' })}
           onEdit={() => edit(openServer)}
           onMenu={openMenu}
+          dirtyFile={dirtyFile}
+          onDirtyChange={setDirtyFile}
         />
       ) : (
         <Servers state={state} onAdd={(isForProject) => setView({ name: 'form', isForProject })} onOpen={open} onMenu={openMenu} />
       )}
       {transfer ? <TransferBar transfer={transfer} onAction={(action) => void run(`/transfer/${action}`, { id: transfer.id })} /> : null}
       {menu ? <ContextMenu testId="server-menu" at={menu} onClose={closeMenu} /> : null}
-      {disconnecting && stopping ? (
+      {disconnecting && (stopping || unsavedDisconnecting) ? (
         <Dialog
           testId="server-disconnect"
-          title={stopping.kind === 'delete' ? 'Stop deleting?' : `Stop the ${stopping.kind}?`}
-          body={
-            stopping.kind === 'delete'
-              ? `Disconnecting from ${disconnecting.name} stops deleting ${stopping.name}. What is deleted already stays deleted.`
-              : `Disconnecting from ${disconnecting.name} stops ${stopping.name}.`
-          }
+          title={stopping ? (stopping.kind === 'delete' ? 'Stop deleting?' : `Stop the ${stopping.kind}?`) : 'Discard unsaved changes?'}
+          body={disconnectingText}
           confirmLabel="Disconnect"
           isDestructive
           onCancel={() => setDisconnecting(undefined)}
           onConfirm={() => {
             setDisconnecting(undefined);
+            setDirtyFile(null);
             disconnect(disconnecting);
+          }}
+        />
+      ) : null}
+      {guarding ? (
+        <Dialog
+          testId="server-guard-unsaved"
+          title="Discard unsaved changes?"
+          body={guarding.body}
+          confirmLabel={guarding.label}
+          isDestructive
+          onCancel={() => setGuarding(undefined)}
+          onConfirm={() => {
+            const action = guarding.action;
+            setGuarding(undefined);
+            setDirtyFile(null);
+            action();
           }}
         />
       ) : null}
@@ -177,12 +215,13 @@ export function App({ host }: { host: Host }) {
         <Dialog
           testId="server-remove"
           title={`Remove ${removing.name}?`}
-          body={`The connection closes, and its address and any saved password are deleted from this computer. Your key file and the server itself are not touched.${stoppingText(stoppedBy(removing))}`}
+          body={`The connection closes, and its address and any saved password are deleted from this computer. Your key file and the server itself are not touched.${stoppingText(stoppedBy(removing))}${unsavedFor(removing) ? ` Your unsaved changes to ${unsavedFor(removing)} will be lost.` : ''}`}
           confirmLabel="Remove"
           isDestructive
           onCancel={() => setRemoving(undefined)}
           onConfirm={() => {
             setRemoving(undefined);
+            setDirtyFile(null);
             setView({ name: 'list' });
             void run('/server/remove', { id: removing.id });
           }}

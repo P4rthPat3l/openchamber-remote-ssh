@@ -31,11 +31,16 @@ export function ServerView(props: {
   onBack: () => void;
   onEdit: () => void;
   onMenu: OpenMenu;
+  /** The open file's name when it has changes not yet on the server. */
+  dirtyFile: string | null;
+  onDirtyChange: (name: string | null) => void;
 }) {
   const { server, run, tab } = props;
   const { connection, shell, id } = server;
   // Kept here, because the question closes while a password is tried.
   const [isSecretSaved, setIsSecretSaved] = useState(server.hasSecret);
+  const [isAskingToLeave, setIsAskingToLeave] = useState(false);
+  const [isAskingToReconnect, setIsAskingToReconnect] = useState(false);
   const status = statusOf(server) ?? { text: 'Not connected', tone: 'muted' };
   const tabs = useRef<HTMLDivElement>(null);
   // Files stays once opened, and a new session reads the folder that was shown last.
@@ -45,7 +50,7 @@ export function ServerView(props: {
   return (
     <div className="server-view" data-testid="server">
       <header className="header">
-        <IconButton testId="server-back-button" label="Back to servers" onClick={props.onBack}>
+        <IconButton testId="server-back-button" label="Back to servers" onClick={() => (props.dirtyFile ? setIsAskingToLeave(true) : props.onBack())}>
           <RiArrowLeftLine />
         </IconButton>
         <h1 title={server.name}>{server.name}</h1>
@@ -61,7 +66,11 @@ export function ServerView(props: {
           <span>
             {connection.reason === 'exit' ? 'Session ended' : 'Connection lost'} at {new Date(connection.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
           </span>
-          <Button testId="server-reconnect-button" label={connection.reason === 'exit' ? 'Connect' : 'Reconnect'} onClick={() => void run('/connect', { id, secret: null })} />
+          <Button
+            testId="server-reconnect-button"
+            label={connection.reason === 'exit' ? 'Connect' : 'Reconnect'}
+            onClick={() => (props.dirtyFile ? setIsAskingToReconnect(true) : void run('/connect', { id, secret: null }))}
+          />
         </div>
       ) : null}
       {shell ? (
@@ -117,6 +126,7 @@ export function ServerView(props: {
                   onFolder={(path) => {
                     folder.current = path;
                   }}
+                  onDirtyChange={props.onDirtyChange}
                 />
               </div>
             ) : null}
@@ -133,6 +143,34 @@ export function ServerView(props: {
           onEdit={props.onEdit}
         />
       )}
+      {isAskingToLeave && props.dirtyFile ? (
+        <Dialog
+          testId="server-leave-unsaved"
+          title="Leave with unsaved changes?"
+          body={`Your changes to ${props.dirtyFile} have not been saved to the server. Save the file before leaving, or discard them.`}
+          confirmLabel="Discard and leave"
+          isDestructive
+          onCancel={() => setIsAskingToLeave(false)}
+          onConfirm={() => {
+            setIsAskingToLeave(false);
+            props.onBack();
+          }}
+        />
+      ) : null}
+      {isAskingToReconnect && props.dirtyFile ? (
+        <Dialog
+          testId="server-reconnect-unsaved"
+          title="Reconnect and discard changes?"
+          body={`Reconnecting starts a new session and discards your unsaved changes to ${props.dirtyFile}. Save the file first to keep them.`}
+          confirmLabel="Discard and reconnect"
+          isDestructive
+          onCancel={() => setIsAskingToReconnect(false)}
+          onConfirm={() => {
+            setIsAskingToReconnect(false);
+            void run('/connect', { id, secret: null });
+          }}
+        />
+      ) : null}
     </div>
   );
 }

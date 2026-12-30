@@ -23,7 +23,10 @@ export const messageOf = (error: unknown): string => (error instanceof Error ? e
 
 export const post = <Answer>(host: Host, path: string, body: unknown) => send<Answer>(host, { method: 'POST', path, body: JSON.stringify(body) });
 
-export const sendPart = (host: Host, query: Record<string, string>, bytes: Uint8Array<ArrayBuffer>) => send(host, { method: 'POST', path: '/upload/part', query, bytes });
+export const sendBytes = <Answer>(host: Host, path: string, query: Record<string, string>, bytes: Uint8Array<ArrayBuffer>) =>
+  send<Answer>(host, { method: 'POST', path, query, bytes });
+
+export const sendPart = (host: Host, query: Record<string, string>, bytes: Uint8Array<ArrayBuffer>) => sendBytes(host, '/upload/part', query, bytes);
 
 async function send<Answer>(host: Host, request: ServiceRequest): Promise<Answer> {
   const response = await host.serviceRequest(request).catch((error) => {

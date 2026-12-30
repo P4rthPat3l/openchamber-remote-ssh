@@ -24775,6 +24775,14 @@ var uploadRequest = object({
   replace: array(object({ name: string2(), version: string2() }))
 });
 var partQuery = object({ transfer: id, file: exports_coerce.number().int().min(0), offset: exports_coerce.number().int().min(0) });
+var fileSaveQuery = object({
+  id,
+  path: string2().startsWith("/"),
+  version: string2().regex(/^[0-9a-f]{64}$/),
+  lineEnding: _enum(["lf", "crlf", "none"]),
+  bom: _enum(["0", "1"]),
+  overwrite: _enum(["0", "1"]).default("0")
+});
 var localRequest = object({ folder: string2().nullable() });
 var localFolderRequest = object({ folder: string2().startsWith("/"), name: fileName });
 var downloadRequest = object({ id, path: string2(), folder: string2().startsWith("/"), isReplacing: boolean2() });
@@ -25527,11 +25535,15 @@ function explain(error, { host, port }) {
 }
 
 // src/service/files.ts
+import { createHash as createHash2, randomBytes } from "node:crypto";
 import { posix } from "node:path";
 var DEADLINE = 15000;
 var MAX_ENTRIES = 5000;
 var MAX_FILE = 1048576;
+var WRITE_CHUNK = 32768;
 var MAX_STATS = 64;
+var hashOf = (bytes) => createHash2("sha256").update(bytes).digest("hex");
+var partName = () => `.remote-ssh-${randomBytes(8).toString("hex")}`;
 var names = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 async function listFolder(request) {
   const server = findServer(request.id);
@@ -25567,27 +25579,166 @@ async function readRemoteFile({ id, path }) {
     const stats = await ask((done) => sftp.stat(path, done));
     if (!stats.isFile())
       throw new ServiceError("FAILED", `${path} is not a regular file, so it cannot be opened.`);
-    if (stats.size > MAX_FILE)
-      return { path, size: stats.size, kind: "large" };
-    const handle = await ask((done) => sftp.open(path, "r", done));
-    const buffer = Buffer.allocUnsafe(MAX_FILE + 1);
-    let length = 0;
-    try {
-      while (length < buffer.length) {
-        const count = await ask((done) => sftp.read(handle, buffer, length, buffer.length - length, length, done));
-        if (!count)
-          break;
-        length += count;
-      }
-    } finally {
-      sftp.close(handle, () => {});
-    }
-    if (length > MAX_FILE)
-      return { path, size: length, kind: "large" };
-    const bytes = buffer.subarray(0, length);
+    const raw = await readWholeFile(sftp, path, stats.size);
+    if ("largeSize" in raw)
+      return { path, size: raw.largeSize, kind: "large" };
+    const { bytes } = raw;
     const text = bytes.subarray(0, 8000).includes(0) ? null : decode2(bytes);
-    return text === null ? { path, size: length, kind: "binary" } : { path, size: length, kind: "text", text };
+    if (text === null)
+      return { path, size: bytes.length, kind: "binary" };
+    return { path, size: bytes.length, kind: "text", text, version: hashOf(bytes), lineEnding: lineEndingOf(text), hasBom: hasBomOf(bytes) };
   });
+}
+async function readWholeFile(sftp, path, namedSize) {
+  if (namedSize > MAX_FILE)
+    return { largeSize: namedSize };
+  const handle = await ask((done) => sftp.open(path, "r", done));
+  const buffer = Buffer.allocUnsafe(MAX_FILE + 1);
+  let length = 0;
+  try {
+    while (length < buffer.length) {
+      const count = await ask((done) => sftp.read(handle, buffer, length, buffer.length - length, length, done));
+      if (!count)
+        break;
+      length += count;
+    }
+  } finally {
+    sftp.close(handle, () => {});
+  }
+  return length > MAX_FILE ? { largeSize: length } : { bytes: buffer.subarray(0, length) };
+}
+var hasBomOf = (bytes) => bytes.length >= 3 && bytes[0] === 239 && bytes[1] === 187 && bytes[2] === 191;
+function lineEndingOf(text) {
+  const withoutCrlf = text.replaceAll(`\r
+`, "");
+  const crlf = (text.length - withoutCrlf.length) / 2;
+  const cr = withoutCrlf.match(/\r/g)?.length ?? 0;
+  const lf = withoutCrlf.match(/\n/g)?.length ?? 0;
+  if ([crlf, cr, lf].filter((count) => count > 0).length > 1)
+    return "mixed";
+  if (crlf > 0)
+    return "crlf";
+  if (cr > 0)
+    return "cr";
+  if (lf > 0)
+    return "lf";
+  return "none";
+}
+var isSaving = false;
+var isSavingFile = () => isSaving;
+async function resolveRegular(sftp, path, notFound, notRegular) {
+  const entry = await lookUp(sftp, "lstat", path);
+  if (!entry)
+    throw new ServiceError("NOT_FOUND", notFound);
+  let target = path;
+  let stats = entry;
+  if (entry.isSymbolicLink()) {
+    target = await ask((done) => sftp.realpath(path, done)).catch((error) => {
+      if (statusOf(error) === 2)
+        throw new ServiceError("NOT_FOUND", notFound);
+      throw error;
+    });
+    const found = await lookUp(sftp, "stat", target);
+    if (!found)
+      throw new ServiceError("NOT_FOUND", notFound);
+    stats = found;
+  }
+  if (!stats.isFile())
+    throw new ServiceError("FAILED", notRegular);
+  return { target, stats };
+}
+async function saveRemoteFile({ id, path, version, lineEnding, bom, overwrite }, body) {
+  if (isSaving)
+    throw new ServiceError("BUSY", "Wait until the other save ends.");
+  const name = posix.basename(path);
+  requireExact(path);
+  if (body.length > MAX_FILE)
+    throw new ServiceError("FAILED", `${name} is larger than 1 MB, so it cannot be saved here.`);
+  let incoming;
+  try {
+    incoming = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body);
+  } catch {
+    throw new ServiceError("BAD_REQUEST", "The text is not valid UTF-8.");
+  }
+  const normalized = incoming.replaceAll(`\r
+`, `
+`).replaceAll("\r", `
+`);
+  const isOverwrite = overwrite === "1";
+  isSaving = true;
+  try {
+    return await withSftp(findServer(id), { verb: "write", noun: "file", path }, async (sftp) => {
+      const missing = `${name} is no longer on the server.`;
+      const notRegular = `${name} is not a regular file, so it cannot be saved here.`;
+      const first = await resolveRegular(sftp, path, missing, notRegular);
+      let savedEnding;
+      let savedBom;
+      if (isOverwrite) {
+        savedEnding = lineEnding;
+        savedBom = bom === "1";
+      } else {
+        const current = await readWholeFile(sftp, first.target, first.stats.size);
+        if ("largeSize" in current)
+          throw new ServiceError("CONFLICT", `${name} changed on the server since you opened it.`);
+        if (hashOf(current.bytes) !== version)
+          throw new ServiceError("CONFLICT", `${name} changed on the server since you opened it.`);
+        const decoded = decode2(current.bytes);
+        if (decoded === null)
+          throw new ServiceError("FAILED", `${name} is not UTF-8 text, so it cannot be saved here.`);
+        const ending = lineEndingOf(decoded);
+        if (ending === "mixed" || ending === "cr")
+          throw new ServiceError("FAILED", `${name} has line endings that cannot be preserved here.`);
+        savedEnding = ending;
+        savedBom = hasBomOf(current.bytes);
+      }
+      const eol = savedEnding === "crlf" ? `\r
+` : `
+`;
+      const output = Buffer.from(`${savedBom ? "\uFEFF" : ""}${normalized.replaceAll(`
+`, eol)}`, "utf8");
+      if (output.length > MAX_FILE)
+        throw new ServiceError("FAILED", `${name} is larger than 1 MB, so it cannot be saved here.`);
+      const mode = first.stats.mode & 4095;
+      const part = posix.join(posix.dirname(first.target), partName());
+      let isCreated = false;
+      let isPlaced = false;
+      try {
+        const handle = await ask((done) => sftp.open(part, "wx", mode, done));
+        isCreated = true;
+        try {
+          for (let offset = 0;offset < output.length; offset += WRITE_CHUNK) {
+            const length = Math.min(WRITE_CHUNK, output.length - offset);
+            await ask((done) => sftp.write(handle, output, offset, length, offset, (error) => done(error, undefined)));
+          }
+        } finally {
+          sftp.close(handle, () => {});
+        }
+        await ask((done) => sftp.chmod(part, mode, (error) => done(error, undefined)));
+        if (!isOverwrite) {
+          const changed = `${name} changed on the server while it was being saved.`;
+          const last = await resolveRegular(sftp, path, changed, changed);
+          if (last.target !== first.target)
+            throw new ServiceError("CONFLICT", changed);
+          const again = await readWholeFile(sftp, last.target, last.stats.size);
+          if ("largeSize" in again || hashOf(again.bytes) !== version)
+            throw new ServiceError("CONFLICT", changed);
+        }
+        await ask((done) => sftp.ext_openssh_rename(part, first.target, (error) => done(error, undefined))).catch((error) => {
+          if (!messageOf(error).includes("does not support this extended request"))
+            throw error;
+          throw new ServiceError("FAILED", "This server cannot replace a file in one step, so the file was not saved.");
+        });
+        isPlaced = true;
+      } catch (error) {
+        if (isCreated && !isPlaced)
+          await ask((done) => sftp.unlink(part, (error) => done(error, undefined))).catch(() => {});
+        throw error;
+      }
+      return { version: hashOf(output), size: output.length };
+    });
+  } finally {
+    isSaving = false;
+  }
 }
 function decode2(bytes) {
   try {
@@ -25708,8 +25859,11 @@ function explain2(error, { user, host }, { verb, noun, path }) {
   const status = statusOf(error);
   if (status === 2)
     return new ServiceError("NOT_FOUND", `There is no ${noun} at ${path}.`);
-  if (status === 3)
+  if (status === 3) {
+    if (verb === "write")
+      return new ServiceError("DENIED", `The user ${user} is not allowed to save ${path}.`);
     return new ServiceError("DENIED", `The user ${user} is not allowed to ${verb === "list" || verb === "read" ? "read it" : "change this folder"}.`);
+  }
   if (status !== undefined)
     return new ServiceError("FAILED", `Could not ${verb} ${path}. ${messageOf(error)}`);
   if (messageOf(error).includes("subsystem"))
@@ -25764,14 +25918,14 @@ async function listLocal(asked) {
 
 // src/service/probe.ts
 var import_ssh23 = __toESM(require_lib2(), 1);
-import { createHash as createHash2 } from "node:crypto";
+import { createHash as createHash3 } from "node:crypto";
 import { readFile as readFile3 } from "node:fs/promises";
 var CONNECT_TIMEOUT = 8000;
 var SECRET_TIMEOUT = 3000;
 var IDLE_TIMEOUT = 10 * 60000;
 var probes = new Map;
 var runs = new Map;
-var hash = (...parts) => createHash2("sha256").update(parts.join("\x00")).digest("hex");
+var hash = (...parts) => createHash3("sha256").update(parts.join("\x00")).digest("hex");
 function touch(probe) {
   if (probe.timer)
     clearTimeout(probe.timer);
@@ -25977,7 +26131,7 @@ function connectProbe(probe, target, trusted, credentials) {
       keepaliveCountMax: 3,
       algorithms: { serverHostKey: hostKeyOrder(trusted?.type) },
       hostVerifier: (key) => {
-        const fingerprint = `SHA256:${createHash2("sha256").update(key).digest("base64").replace(/=+$/, "")}`;
+        const fingerprint = `SHA256:${createHash3("sha256").update(key).digest("base64").replace(/=+$/, "")}`;
         if (trusted?.fingerprint === fingerprint)
           return true;
         const type = key.subarray(4, 4 + key.readUInt32BE(0)).toString("latin1");
@@ -26017,7 +26171,7 @@ function projectOf(directory) {
 }
 
 // src/service/transfers.ts
-import { randomBytes } from "node:crypto";
+import { randomBytes as randomBytes2 } from "node:crypto";
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { appendFile, link, lstat, open as open2, rename as rename2, rm, stat as stat2 } from "node:fs/promises";
 import { join as join5, posix as posix3 } from "node:path";
@@ -26110,9 +26264,8 @@ var stagedPath = ({ transfer }, index) => join5(uploads, `${transfer.id}-${index
 mkdirSync(uploads, { recursive: true, mode: 448 });
 for (const name of readdirSync(uploads))
   rmSync(join5(uploads, name), { recursive: true, force: true });
-var partName = () => `.remote-ssh-${randomBytes(8).toString("hex")}`;
 var codeOf2 = (error) => error instanceof Error && "code" in error ? error.code : undefined;
-var newTransfer = (server) => ({ id: randomBytes(8).toString("hex"), serverId: server.id, serverName: server.name, done: 0, index: 0, status: "running", message: "" });
+var newTransfer = (server) => ({ id: randomBytes2(8).toString("hex"), serverId: server.id, serverName: server.name, done: 0, index: 0, status: "running", message: "" });
 var isStaged = ({ staged, size }) => staged === size;
 var versionOf = ({ size, mtime }) => `${size} ${Number(mtime)}`;
 function refuse(current, reason) {
@@ -26139,10 +26292,18 @@ function requireConnection(serverId) {
   return server;
 }
 function requireIdle() {
+  if (isSavingFile())
+    throw new ServiceError("BUSY", "Wait until the file is saved.");
   if (job?.transfer.status === "running")
     throw new ServiceError("BUSY", "Another upload, download or delete is running. Wait until it ends.");
 }
+function requireNoTransfer() {
+  if (job?.transfer.status === "running")
+    throw new ServiceError("BUSY", `Wait until the ${job.transfer.kind} ends.`);
+}
 function requireNoDelete(serverId) {
+  if (isSavingFile())
+    throw new ServiceError("BUSY", "Wait until the file is saved.");
   if (job?.kind === "delete" && job.transfer.status === "running" && isSameTarget(findServer(job.transfer.serverId), findServer(serverId))) {
     throw new ServiceError("BUSY", "Wait until the delete ends.");
   }
@@ -26650,6 +26811,13 @@ var routes = new Map([
   ["/disconnect", (body) => disconnect(serverRequest.parse(body).id)],
   ["/files/list", (body) => listFolder(filesRequest.parse(body))],
   ["/files/read", (body) => readRemoteFile(filesRequest.parse(body))],
+  ["/files/save", (body, query) => {
+    if (!Buffer.isBuffer(body))
+      throw new ServiceError("BAD_REQUEST", "The file is sent as bytes.");
+    const request = fileSaveQuery.parse(Object.fromEntries(query));
+    requireNoTransfer();
+    return saveRemoteFile(request, body);
+  }],
   ["/files/rename", (body) => {
     const request = renameRequest.parse(body);
     requireNoDelete(request.id);
