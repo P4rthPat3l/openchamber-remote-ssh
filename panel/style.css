@@ -20,6 +20,20 @@ body,
   margin: 0;
 }
 
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+button {
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+}
+
+.touch-only {
+  display: none;
+}
+
 /* The kit reserves a scrollbar gutter on the root, which never scrolls here. */
 :root:root {
   scrollbar-gutter: auto;
@@ -174,6 +188,7 @@ button.oc-sdk-btn.icon-button:disabled,
 }
 
 .header h1 {
+  min-width: 0;
   overflow: hidden;
   font-size: calc(14rem / 14);
   font-weight: 600;
@@ -662,6 +677,10 @@ button.oc-sdk-btn.icon-button:disabled,
   min-height: 0;
 }
 
+.terminal-keys {
+  display: none;
+}
+
 .terminal-bar {
   display: flex;
   flex: none;
@@ -780,6 +799,13 @@ button.oc-sdk-btn.icon-button:disabled,
   gap: calc(4rem / 14);
   height: calc(40rem / 14);
   padding: 0 calc(8rem / 14);
+}
+
+.folder-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: calc(4rem / 14);
 }
 
 #root .folder-bar .oc-sdk-input {
@@ -1161,4 +1187,336 @@ button.oc-sdk-btn.icon-button:disabled,
 
 .save-list > .kit {
   margin: auto;
+}
+
+/* On a touch screen the app's touch sizes: rows and options 44 px, controls 36 px, and 16 px text in fields so iOS
+   does not zoom the page when one takes focus. They are CSS pixels like the host's phone shell, not the desktop rem
+   scale, because the phone shell gives an extension a 16 px root instead of 14 px. */
+@media (pointer: coarse) {
+  #root .oc-sdk-btn {
+    height: 36px;
+  }
+
+  #root .field .oc-sdk-input,
+  #root .folder-bar .oc-sdk-input,
+  #root .file-filter .oc-sdk-input,
+  #root .terminal-search .oc-sdk-input {
+    height: 40px;
+    font-size: max(16px, var(--text-label));
+  }
+
+  #root .oc-sdk-check {
+    min-height: 36px;
+    padding: 8px 0;
+  }
+
+  button.oc-sdk-btn.icon-button {
+    width: 36px;
+    height: 36px;
+  }
+
+  .touch-only {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .servers,
+  .form,
+  .file-list,
+  .save-list,
+  #root .suggestions,
+  #root .context-menu,
+  .dialog,
+  .terminal-keys {
+    overscroll-behavior: contain;
+  }
+
+  .header {
+    gap: 8px;
+    padding: 0 8px;
+  }
+
+  .header h1 {
+    font-size: 16px;
+  }
+
+  .group-heading {
+    height: 44px;
+  }
+
+  .server-row {
+    min-height: 44px;
+  }
+
+  .server-open,
+  .file-row {
+    -webkit-touch-callout: none;
+    user-select: none;
+  }
+
+  .server-open > .status {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 42%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .form {
+    padding: 8px 12px 16px;
+  }
+
+  .form-row > .field:last-child {
+    width: 84px;
+  }
+
+  .field-box > svg {
+    right: 8px;
+  }
+
+  #root .field-box > .icon-button {
+    right: 2px;
+  }
+
+  #root .field-box:has(> .icon-button) > .oc-sdk-input {
+    padding-right: 44px;
+  }
+
+  #root .suggestions {
+    max-height: min(220px, 35dvh);
+  }
+
+  .suggestion {
+    justify-content: center;
+    min-height: 44px;
+    padding: 8px 10px;
+    font-size: max(16px, var(--text-meta));
+  }
+
+  .switch :is(label, button) {
+    height: 36px;
+    font-size: 14px;
+  }
+
+  .form-actions {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 12px;
+  }
+
+  .message {
+    padding: 24px 16px;
+  }
+
+  .dialog {
+    width: min(448px, calc(100vw - 1rem));
+    max-height: calc(100dvh - 1rem);
+    padding: 16px;
+    overflow-y: auto;
+  }
+
+  .dialog-actions {
+    gap: 8px;
+  }
+
+  .fingerprint code {
+    font-size: 13px;
+  }
+
+  .context-menu {
+    max-height: calc(100dvh - 8px);
+  }
+
+  #root .context-menu .oc-sdk-option {
+    min-height: 44px;
+    font-size: 16px;
+  }
+
+  .terminal-bar {
+    height: 44px;
+    gap: 0;
+    padding: 0 4px;
+  }
+
+  #root .terminal-bar .icon-button {
+    width: 36px;
+    height: 36px;
+  }
+
+  .terminal-bar-divider {
+    margin: 0 2px;
+  }
+
+  .terminal-zoom {
+    min-width: 30px;
+    font-size: 13px;
+  }
+
+  .terminal-keys {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 4px;
+    padding: 0 8px 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .terminal-keys::-webkit-scrollbar {
+    display: none;
+  }
+
+  .terminal-key {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    min-width: 36px;
+    height: 36px;
+    padding: 0 8px;
+    border: 1px solid var(--edge);
+    border-radius: 6px;
+    background: var(--oc-elevated);
+    color: var(--oc-elevated-fg);
+    font: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+  }
+
+  .terminal-key:disabled {
+    opacity: 0.45;
+  }
+
+  .terminal-key[aria-pressed='true'] {
+    border-color: var(--oc-primary);
+    background: color-mix(in srgb, var(--oc-primary) 18%, var(--oc-elevated));
+    color: var(--oc-primary-text);
+  }
+
+  .terminal-search {
+    top: 4px;
+    right: 8px;
+    width: calc(100% - 16px);
+    max-width: none;
+  }
+
+  .terminal-search-count {
+    min-width: 48px;
+    font-size: 12px;
+  }
+
+  #root .terminal-search .icon-button {
+    width: 36px;
+    height: 36px;
+  }
+
+  .terminal-box {
+    margin: 4px 0 8px 8px;
+  }
+
+  .terminal-box .xterm-viewport {
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .tabs {
+    margin: 0 8px 4px;
+  }
+
+  .folder-bar {
+    flex-wrap: wrap;
+    gap: 4px;
+    height: auto;
+    padding: 4px 8px;
+  }
+
+  .folder-bar > .oc-sdk-input {
+    flex: 1 1 0;
+    height: 40px;
+  }
+
+  .folder-actions {
+    width: 100%;
+    justify-content: flex-end;
+    gap: 4px;
+  }
+
+  .file-filter {
+    gap: 4px;
+    height: 44px;
+    padding: 0 8px;
+  }
+
+  #root .file-filter .icon-button {
+    width: 36px;
+    height: 36px;
+  }
+
+  .file-row {
+    height: 44px;
+  }
+
+  .file-line:not([data-kind='file']):is(:hover, :focus-within) > .file-row,
+  .file-line:not([data-kind='file']) > .file-row {
+    padding-right: 52px;
+  }
+
+  .file-line[data-kind='file']:is(:hover, :focus-within) > .file-row,
+  .file-line[data-kind='file'] > .file-row {
+    padding-right: 92px;
+  }
+
+  .file-actions {
+    right: 8px;
+  }
+
+  #root .file-actions .icon-button {
+    width: 36px;
+    height: 36px;
+  }
+
+  .file-actions .icon-button svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  .file-header {
+    height: 44px;
+    padding: 0 8px;
+  }
+
+  .file-place {
+    padding: 0 8px 8px;
+  }
+
+  .file-text {
+    font-size: 14px;
+  }
+
+  .file-edit {
+    font-size: 16px;
+  }
+
+  .file-text pre {
+    padding: 8px 10px;
+  }
+
+  .file-area {
+    padding: 8px 10px;
+  }
+
+  .transfer-bar {
+    gap: 6px;
+    padding: 8px;
+  }
+
+  .dialog .save-list {
+    height: min(180px, 32dvh);
+  }
+
+  .save-folder code {
+    font-size: 14px;
+  }
 }

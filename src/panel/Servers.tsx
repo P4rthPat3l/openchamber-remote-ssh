@@ -1,6 +1,6 @@
 import { RiAddLine, RiErrorWarningLine, RiFolderLine, RiLoader4Line, RiMoreFill, RiServerLine } from '@remixicon/react';
 import type { Server, State } from '../contract.ts';
-import { below, type MenuAt } from './ContextMenu.tsx';
+import { below, longPressMenu, type MenuAt } from './ContextMenu.tsx';
 import { Button, IconButton, Message } from './kit.tsx';
 import type { Tab } from './ServerView.tsx';
 
@@ -78,7 +78,14 @@ function ServerRow({ server, onOpen, onMenu }: { server: Server; onOpen: (tab: T
         onMenu(server, event.clientX || event.clientY ? { x: event.clientX, y: event.clientY, origin } : below(origin));
       }}
     >
-      <button type="button" className="server-open" data-testid={`servers-row-${server.id}`} onClick={() => onOpen('terminal')} title={`${server.name}\n${addressOf(server)}`}>
+      <button
+        type="button"
+        className="server-open"
+        data-testid={`servers-row-${server.id}`}
+        onClick={() => onOpen('terminal')}
+        title={`${server.name}\n${addressOf(server)}`}
+        {...longPressMenu((x, y, origin) => onMenu(server, { x, y, origin }))}
+      >
         <Icon className={server.connection.status === 'connecting' ? 'spinning' : status?.tone} />
         <span className="server-text">
           <span className="server-name">{server.name}</span>

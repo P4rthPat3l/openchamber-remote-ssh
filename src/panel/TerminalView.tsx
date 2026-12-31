@@ -2,8 +2,8 @@ import type { HostThemeTokens } from '@openchamber/sdk';
 import { SearchAddon, type ISearchOptions } from '@xterm/addon-search';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal, type ITheme } from '@xterm/xterm';
-import { RiArrowDownSLine, RiArrowUpSLine, RiCloseLine, RiDownload2Line, RiEraserLine, RiRefreshLine, RiZoomInLine, RiZoomOutLine } from '@remixicon/react';
-import { useEffect, useRef, useState } from 'react';
+import { RiArrowDownSLine, RiArrowUpSLine, RiCloseLine, RiDownload2Line, RiEraserLine, RiRefreshLine, RiSearchLine, RiZoomInLine, RiZoomOutLine } from '@remixicon/react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { ChangedEvent, ReadAnswer, TerminalLogAnswer } from '../contract.ts';
 import { IconButton } from './kit.tsx';
 import { copy, messageOf, post, randomId, sendBytes, ServiceFailure, type Host } from './service.ts';
@@ -119,6 +119,8 @@ export function TerminalView(props: Props) {
   const fontSizeRef = useRef(savedFontSize);
   fontSizeRef.current = fontSize;
   const [isSavingLog, setIsSavingLog] = useState(false);
+  const [isCtrl, setIsCtrl] = useState(false);
+  const ctrl = useRef(false);
 
   const applyFontSize = (next: number) => {
     const size = Math.max(MIN_FONT_SIZE, Math.min(MAX_FONT_SIZE, next));
@@ -220,7 +222,14 @@ export function TerminalView(props: Props) {
     xterm.onData((data) => {
       // Without the focus this is an answer to a program's query, which the window with the focus also gives.
       if (isReplaying || !latest.current.isConnected || !document.hasFocus()) return;
-      waiting += data;
+      let input = data;
+      if (ctrl.current) {
+        ctrl.current = false;
+        setIsCtrl(false);
+        // A latched Ctrl turns the next typed letter into its control code, so Ctrl then C sends Ctrl+C.
+        if (/^[a-zA-Z]$/.test(data)) input = String.fromCharCode(data.toUpperCase().charCodeAt(0) - 64);
+      }
+      waiting += input;
       void send();
     });
 
@@ -314,6 +323,12 @@ export function TerminalView(props: Props) {
   }, [isSearchOpen]);
 
   useEffect(() => {
+    if (props.isShown) return;
+    ctrl.current = false;
+    setIsCtrl(false);
+  }, [props.isShown]);
+
+  useEffect(() => {
     if (!isSearchOpen) return;
     const current = terminal.current;
     const searchAddon = search.current;
@@ -375,9 +390,39 @@ export function TerminalView(props: Props) {
     }
   };
 
+  const pressKey = (data: string) => {
+    const current = terminal.current;
+    if (!current || !props.isConnected) return;
+    current.xterm.focus();
+    current.xterm.input(data);
+  };
+  const pressArrow = (direction: 'A' | 'B' | 'C' | 'D') => {
+    const current = terminal.current;
+    if (!current || !props.isConnected) return;
+    current.xterm.focus();
+    current.xterm.input(`${current.xterm.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b['}${direction}`);
+  };
+  const toggleCtrl = () => {
+    const next = !ctrl.current;
+    ctrl.current = next;
+    setIsCtrl(next);
+    terminal.current?.xterm.focus();
+  };
+  const openSearch = () => {
+    if (isSearchOpen) {
+      searchInput.current?.focus();
+      searchInput.current?.select();
+    } else setIsSearchOpen(true);
+  };
+
   return (
     <div className="terminal-view">
       <div className="terminal-bar">
+        <span className="touch-only">
+          <IconButton testId="terminal-search-open-button" label="Search terminal" onClick={openSearch}>
+            <RiSearchLine />
+          </IconButton>
+        </span>
         <IconButton testId="terminal-save-button" label="Save scrollback" disabled={isSavingLog} onClick={() => void saveScrollback()}>
           <RiDownload2Line />
         </IconButton>
@@ -397,6 +442,29 @@ export function TerminalView(props: Props) {
         <IconButton testId="terminal-zoom-reset-button" label="Reset terminal text size" onClick={() => applyFontSize(DEFAULT_FONT_SIZE)}>
           <RiRefreshLine />
         </IconButton>
+      </div>
+      <div className="terminal-keys" role="toolbar" aria-label="Terminal keys">
+        <KeyButton testId="terminal-key-escape-button" label="Escape" disabled={!props.isConnected} onClick={() => pressKey('\x1b')}>
+          Esc
+        </KeyButton>
+        <KeyButton testId="terminal-key-tab-button" label="Tab" disabled={!props.isConnected} onClick={() => pressKey('\t')}>
+          Tab
+        </KeyButton>
+        <KeyButton testId="terminal-key-ctrl-button" label="Control" isPressed={isCtrl} disabled={!props.isConnected} onClick={toggleCtrl}>
+          Ctrl
+        </KeyButton>
+        <KeyButton testId="terminal-key-left-button" label="Left arrow" disabled={!props.isConnected} onClick={() => pressArrow('D')}>
+          ←
+        </KeyButton>
+        <KeyButton testId="terminal-key-up-button" label="Up arrow" disabled={!props.isConnected} onClick={() => pressArrow('A')}>
+          ↑
+        </KeyButton>
+        <KeyButton testId="terminal-key-down-button" label="Down arrow" disabled={!props.isConnected} onClick={() => pressArrow('B')}>
+          ↓
+        </KeyButton>
+        <KeyButton testId="terminal-key-right-button" label="Right arrow" disabled={!props.isConnected} onClick={() => pressArrow('C')}>
+          →
+        </KeyButton>
       </div>
       <div className="terminal-panel">
         <div className="terminal-box" ref={box} data-testid="terminal" />
@@ -441,6 +509,23 @@ export function TerminalView(props: Props) {
         ) : null}
       </div>
     </div>
+  );
+}
+
+function KeyButton(props: { testId: string; label: string; isPressed?: boolean; disabled?: boolean; onClick: () => void; children: ReactNode }) {
+  return (
+    <button
+      type="button"
+      className="terminal-key"
+      data-testid={props.testId}
+      aria-label={props.label}
+      aria-pressed={props.isPressed}
+      disabled={props.disabled}
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={props.onClick}
+    >
+      {props.children}
+    </button>
   );
 }
 

@@ -2,7 +2,7 @@ import { moveListSelection, navigationKey } from '@openchamber/sdk/ui';
 import { RiArrowUpLine, RiCloseLine, RiDownload2Line, RiErrorWarningLine, RiFileAddLine, RiFileLine, RiFolderAddLine, RiFolderLine, RiFolderOpenLine, RiMoreFill, RiRefreshLine, RiSearchLine } from '@remixicon/react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import type { FileEntry, ListAnswer, Transfer, UploadCheckAnswer } from '../contract.ts';
-import { below, ContextMenu, type MenuAt } from './ContextMenu.tsx';
+import { below, ContextMenu, longPressMenu, type MenuAt } from './ContextMenu.tsx';
 import { Dialog } from './Dialog.tsx';
 import { FileReader, sizeText } from './FileReader.tsx';
 import { Button, IconButton, Message, Spinner } from './kit.tsx';
@@ -286,25 +286,27 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
           <IconButton testId="files-refresh-button" label="Refresh" onClick={() => void load(current)}>
             <RiRefreshLine className={isLoading ? 'spinning' : undefined} />
           </IconButton>
-          <IconButton
-            testId="files-new-file-button"
-            label="New file (Alt+N)"
-            title={changeRefusal ?? (!list || failed ? 'Open a folder first.' : undefined)}
-            disabled={changeRefusal !== undefined || !list || failed !== undefined}
-            onClick={() => askName(undefined, 'file')}
-          >
-            <RiFileAddLine />
-          </IconButton>
-          <IconButton
-            testId="files-new-folder-button"
-            label="New folder (Alt+Shift+N)"
-            title={changeRefusal ?? (!list || failed ? 'Open a folder first.' : undefined)}
-            disabled={changeRefusal !== undefined || !list || failed !== undefined}
-            onClick={() => askName()}
-          >
-            <RiFolderAddLine />
-          </IconButton>
-          <UploadButton testId="files-upload-button" disabledReason={busy ?? (!list || failed ? 'Open a folder first.' : undefined)} onFiles={(files) => void startUpload(files)} />
+          <div className="folder-actions">
+            <IconButton
+              testId="files-new-file-button"
+              label="New file (Alt+N)"
+              title={changeRefusal ?? (!list || failed ? 'Open a folder first.' : undefined)}
+              disabled={changeRefusal !== undefined || !list || failed !== undefined}
+              onClick={() => askName(undefined, 'file')}
+            >
+              <RiFileAddLine />
+            </IconButton>
+            <IconButton
+              testId="files-new-folder-button"
+              label="New folder (Alt+Shift+N)"
+              title={changeRefusal ?? (!list || failed ? 'Open a folder first.' : undefined)}
+              disabled={changeRefusal !== undefined || !list || failed !== undefined}
+              onClick={() => askName()}
+            >
+              <RiFolderAddLine />
+            </IconButton>
+            <UploadButton testId="files-upload-button" disabledReason={busy ?? (!list || failed ? 'Open a folder first.' : undefined)} onFiles={(files) => void startUpload(files)} />
+          </div>
         </div>
         {list && !failed && list.entries.length > 0 ? (
           <div className="file-filter">
@@ -416,6 +418,7 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
                   title={entry.isLink ? `${entry.name}\nLink` : entry.name}
                   aria-disabled={entry.kind === 'other'}
                   onClick={() => open(entry, index)}
+                  {...longPressMenu((x, y, origin) => openMenu(entry, index, { x, y, origin }))}
                 >
                   {entry.kind === 'folder' ? <RiFolderLine /> : <RiFileLine />}
                   <span className="file-name">{entry.name}</span>

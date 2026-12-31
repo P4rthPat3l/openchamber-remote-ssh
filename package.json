@@ -15,7 +15,8 @@
         "id": "remote-ssh",
         "name": "Remote SSH",
         "icon": "server",
-        "entry": "panel/index.html"
+        "entry": "panel/index.html",
+        "mobile": true
       },
       "service": {
         "entry": "service/main.js",

@@ -72,7 +72,7 @@ export function SaveDialog({ host, serverId, path, name, directory, onClose }: P
   const within = (folder: string, name: string) => `${folder === '/' ? '' : folder}/${name}`;
   return (
     <>
-      <Dialog key="save" testId="save" title={`Save ${name}`} body="Choose a folder on this computer." confirmLabel="Save here" onCancel={onClose} onConfirm={() => local && void save(local.folder, false)}>
+      <Dialog key="save" testId="save" title={`Save ${name}`} body="Choose a folder on the computer that runs OpenChamber." confirmLabel="Save here" onCancel={onClose} onConfirm={() => local && void save(local.folder, false)}>
         <div className="save-shortcuts">
           <Button testId="save-downloads-button" label="Downloads" variant="outline" onClick={() => local && show(local.downloads)} />
           {directory ? <Button testId="save-project-button" label="Project folder" variant="outline" onClick={() => show(directory)} /> : null}
@@ -110,7 +110,7 @@ export function SaveDialog({ host, serverId, path, name, directory, onClose }: P
         <NameDialog
           testId="save-new-folder"
           title="New folder"
-          body={`In ${shortened} on this computer.`}
+          body={`In ${shortened} on the computer that runs OpenChamber.`}
           label="Name"
           confirmLabel="Create"
           name=""

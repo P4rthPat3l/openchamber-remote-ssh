@@ -1,6 +1,6 @@
 # Remote SSH for OpenChamber
 
-An OpenChamber extension that adds an SSH terminal and file browser to the right-hand panel. Save a server once, then run commands and manage files on it over the same connection.
+An OpenChamber extension that adds an SSH terminal and file browser to the right-hand panel and to the OpenChamber phone app. Save a server once, then run commands and manage files on it over the same connection.
 
 ![Servers, a terminal and files in the right-hand panel](docs/images/overview.png)
 
@@ -28,6 +28,15 @@ An OpenChamber extension that adds an SSH terminal and file browser to the right
 | Transfers | Upload files by button or drag and drop. Download asks where to save, starting in Downloads or the last folder used. |
 
 ## Use
+
+### Phone app
+
+Remote SSH opens in the OpenChamber phone app as a workspace tab. The panel lays out for a phone width and touch:
+
+- Rows open their menu on a long press, and the row's menu button also works. Menus and dialogs stay inside the screen.
+- The terminal has a row of touch keys under its toolbar: Esc, Tab, Ctrl, and the four arrow keys. Tap Ctrl, then type a letter, to send Ctrl with it (for example Ctrl then C stops a running command). Search opens from the toolbar button.
+- Upload picks files from the phone. Download still saves on the computer that runs OpenChamber, in the folder you choose there, and the Save window says so.
+- Everything else, including editing, renaming and deleting files, works as on the desktop.
 
 ### Add a server
 
@@ -132,6 +141,8 @@ Remote SSH has no analytics and no server of its own. It contacts a server only 
 - SFTP cannot hold a folder open against changes. If another program swaps a folder for a link in the moment between the check and a removal, the delete can follow it. Do not delete a folder that another user can write to and might change.
 - SFTP cannot compare and replace a file in one atomic step. A save checks the file before and after writing its hidden copy. If another program changes the file in the moment between the last check and the rename, the save can still replace that change. Do not edit a file another user is writing to.
 - Unsaved changes stay in the open panel only. Reloading or leaving the OpenChamber page asks the browser first where it allows that, but switching to another project or closing the panel from the host can discard them.
+- On the phone, downloading saves on the computer that runs OpenChamber, not on the phone.
+- On the phone, copying terminal text still uses Ctrl+Shift+C, which needs a hardware keyboard. There is no touch selection or copy button in the terminal.
 
 ## Development
 
@@ -141,7 +152,7 @@ The tests need Docker, Node, `ssh-keygen`, `ssh-agent`, `ssh-add` and Playwright
 | --- | --- |
 | `bun run build` | Writes `panel/main.js`, `panel/xterm.css` and `service/main.js` |
 | `bun run test` | Tests the built service against an OpenSSH server in a container |
-| `bun run test:ui` | Tests the built panel in a browser, with a stand-in for OpenChamber |
+| `bun run test:ui` | Tests the built panel in a desktop browser and a phone viewport, with a stand-in for OpenChamber |
 | `bun run typecheck`, `bun run lint`, `bun run knip` | Static checks |
 
 Licenses of the bundled packages are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).

@@ -217,7 +217,7 @@ test('download into a chosen folder, which is remembered, and replace only after
   await page.getByTestId('files-row-download-button-0').click();
   const dialog = page.getByTestId('save');
   await expect(dialog).toContainText('Save compose.yml');
-  await expect(dialog).toContainText('Choose a folder on this computer.');
+  await expect(dialog).toContainText('Choose a folder on the computer that runs OpenChamber.');
   // There is no open folder, so there is no shortcut to it.
   await expect(page.getByTestId('save-project-button')).toBeHidden();
   await press(page, 'save-downloads-button');
@@ -380,7 +380,7 @@ test('a folder can be added while choosing where to save', async ({ page }) => {
   await expect(page.getByTestId('save-folder')).toHaveText('~/Downloads');
 
   await page.getByTestId('save-new-folder-button').click();
-  await expect(page.getByTestId('save-new-folder')).toContainText('In ~/Downloads on this computer.');
+  await expect(page.getByTestId('save-new-folder')).toContainText('In ~/Downloads on the computer that runs OpenChamber.');
   const name = page.getByTestId('save-new-folder-name-input');
   await name.fill('taken');
   await name.press('Enter');
