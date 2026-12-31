@@ -3,6 +3,7 @@ import type { Server } from '../contract.ts';
 const USER = /^[A-Za-z0-9._-]+$/;
 const HOSTNAME = /^[A-Za-z0-9._-]+$/;
 const COPY_ERROR = 'Could not build an SSH command for these server details.';
+const PPK_ERROR = 'OpenSSH cannot read a PPK key. Convert it with PuTTYgen first.';
 
 const shellWord = (text: string) => (/^[\w@%+=:,./~-]+$/.test(text) ? text : `'${text.replaceAll("'", "'\\''")}'`);
 
@@ -45,6 +46,7 @@ function jumpDestination(user: string, host: string, port: number): string | nul
 export function sshCommand({ auth, keyPath, port, user, host, jumpId, jump }: Server): { command: string } | { error: string } {
   const target = targetDestination(user, host);
   if (target === null || (jumpId !== null && jump === null)) return { error: COPY_ERROR };
+  if (auth === 'key' && keyPath.toLowerCase().endsWith('.ppk')) return { error: PPK_ERROR };
   const args = ['ssh'];
   if (auth === 'key') args.push('-i', shellWord(keyPath));
   if (port !== 22) args.push('-p', String(port));

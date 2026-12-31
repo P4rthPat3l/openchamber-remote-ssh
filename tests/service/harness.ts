@@ -18,14 +18,18 @@ function run(command: string, ...args: string[]): string {
 export const temporaryFolder = () => mkdtempSync(join(tmpdir(), 'remote-ssh-'));
 
 /** Starts an OpenSSH server that lets the user `deploy` in with a fresh key. */
-export async function startSshd(options: { sshdArgs?: string[] } = {}) {
+export async function startSshd(options: { sshdArgs?: string[]; extraPublicKeys?: string[] } = {}) {
   run('docker', 'build', '-q', '-t', IMAGE, join(import.meta.dirname, '../sshd'));
   const folder = temporaryFolder();
   const keyPath = join(folder, 'id_ed25519');
   run('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', keyPath);
   const lockedKeyPath = join(folder, 'id_locked');
   run('ssh-keygen', '-q', '-t', 'ed25519', '-N', 'open sesame', '-f', lockedKeyPath);
-  writeFileSync(join(folder, 'authorized_keys'), [keyPath, lockedKeyPath].map((path) => readFileSync(`${path}.pub`, 'utf8')).join(''));
+  const authorized = [
+    ...[keyPath, lockedKeyPath].map((path) => readFileSync(`${path}.pub`, 'utf8')),
+    ...(options.extraPublicKeys ?? []).map((path) => readFileSync(path, 'utf8')),
+  ];
+  writeFileSync(join(folder, 'authorized_keys'), authorized.join(''));
   // The user inside the container has another id.
   chmodSync(folder, 0o755);
   const port = await freePort();

@@ -35,13 +35,14 @@ import { connect, disconnect, entryOf, forgetConnection, NOT_DELETED, NOT_SAVED,
 import { messageOf, ServiceError } from './errors.ts';
 import { announceState } from './events.ts';
 import { jumpProblem } from './jump.ts';
+import { keyProblemMessage, readKey, readKeys, resolveKey } from './keys.ts';
 import { tryServerChange } from './server-lock.ts';
 import { createFile, createFolder, listFolder, readRemoteFile, renameItem, saveRemoteFile } from './files.ts';
 import { addFolder, listLocal, saveTerminalLog } from './local.ts';
 import { closeProbe, listProbe, startProbe, trustFromProbe } from './probe.ts';
 import { projectOf } from './project.ts';
 import { canSaveSecrets, clearSecret, storeSecret } from './secrets.ts';
-import { readHosts, readKey, readKeys } from './ssh-config.ts';
+import { readHosts } from './ssh-config.ts';
 import { changeServers, isSameTarget, readServers } from './store.ts';
 import { endOf, readShell, resizeShell, writeShell } from './terminal.ts';
 import { cancelTransfer, checkUpload, dismissTransfer, forgetTransfer, readTransfer, requireNoDelete, requireNoTransfer, retryTransfer, startDelete, startDownload, startUpload, uploadPart } from './transfers.ts';
@@ -75,14 +76,18 @@ async function lockedChange<T>(work: () => Promise<T>): Promise<T> {
 
 const saveServer = (request: SaveRequest) =>
   lockedChange(async () => {
-    const { directory, secret, probe, ...fields } = request;
-    const { id } = fields;
+    const { directory, secret, probe, ...rest } = request;
+    const { id } = rest;
     const servers = readServers();
-    const problem = jumpProblem(servers, id, fields.jumpId);
+    const problem = jumpProblem(servers, id, rest.jumpId);
     if (problem) throw new ServiceError('BAD_FIELD', 'The jump host cannot be used.', { jumpId: problem });
-    if (fields.auth === 'key' && !(await readKey(fields.keyPath))) {
-      throw new ServiceError('BAD_FIELD', 'The key was not found.', { keyPath: 'No private key here. Check the path or choose a key.' });
+    let keyPath = rest.keyPath;
+    if (rest.auth === 'key') {
+      const resolved = await resolveKey(keyPath);
+      if (!resolved.ok) throw new ServiceError('BAD_FIELD', 'The key was not found.', { keyPath: keyProblemMessage(resolved.problem) });
+      keyPath = resolved.key.path;
     }
+    const fields = { ...rest, keyPath };
     const project = directory && (await projectOf(directory));
     const old = servers.find((server) => server.id === id);
     const hasMoved = old !== undefined && (old.host !== fields.host || old.port !== fields.port);

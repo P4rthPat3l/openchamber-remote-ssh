@@ -61,7 +61,8 @@ export function ServerForm(props: {
   const [test, setTest] = useState<TestState>();
   const [isPicking, setIsPicking] = useState(false);
   const [{ hosts, keys }, setSuggestions] = useState<SuggestionsAnswer>({ hosts: [], keys: [] });
-  const isEncrypted = useIsEncrypted(host, auth === 'key' ? values.keyPath : '', keys);
+  const keyInfo = useKeyInfo(host, auth === 'key' ? values.keyPath : '', keys);
+  const isEncrypted = keyInfo.isEncrypted;
   const selectedJump = jumpId ? (props.jumpOptions.find((jump) => jump.id === jumpId) ?? (server?.jump?.id === jumpId ? server.jump : undefined)) : undefined;
   const selectedJumpIdentity = selectedJump ? jumpIdentityOf(selectedJump) : '';
   const previousJump = useRef({ id: jumpId, identity: selectedJumpIdentity });
@@ -125,6 +126,9 @@ export function ServerForm(props: {
       resetTest();
     }
   };
+  useEffect(() => {
+    if (keyInfo.resolvedPath) change({ keyPath: keyInfo.resolvedPath });
+  }, [keyInfo.resolvedPath]);
   const port = Number(values.port);
   // The service forgets the saved one with any of these, because it was saved for them.
   const isSame =
@@ -470,17 +474,17 @@ export function ServerForm(props: {
   );
 }
 
-/** Whether the key needs a passphrase. One outside ~/.ssh is looked at once its path is typed. */
-function useIsEncrypted(host: Host, path: string, keys: SuggestionsAnswer['keys']): boolean {
-  const [checked, setChecked] = useState<KeyAnswer['key']>(null);
+/** Whether the key needs a passphrase, and the private key a public key path resolves to. */
+function useKeyInfo(host: Host, path: string, keys: SuggestionsAnswer['keys']): { isEncrypted: boolean; resolvedPath: string | null } {
+  const [checked, setChecked] = useState<{ requested: string; key: KeyAnswer['key'] } | null>(null);
   const listed = keys.find((key) => key.path === path);
   const isListed = listed !== undefined;
   useEffect(() => {
-    if (!path || isListed) return;
+    if (!path || isListed || checked?.requested === path || checked?.key?.path === path) return;
     let isLatest = true;
     const timer = setTimeout(() => {
       post<KeyAnswer>(host, '/ssh/key', { path }).then(
-        ({ key }) => isLatest && setChecked(key),
+        ({ key }) => isLatest && setChecked({ requested: path, key }),
         () => {},
       );
     }, 200);
@@ -488,6 +492,7 @@ function useIsEncrypted(host: Host, path: string, keys: SuggestionsAnswer['keys'
       isLatest = false;
       clearTimeout(timer);
     };
-  }, [host, path, isListed]);
-  return (listed ?? (checked?.path === path ? checked : null))?.isEncrypted ?? false;
+  }, [host, path, isListed, checked]);
+  const found = isListed ? listed : checked && (checked.requested === path || (checked.key !== null && checked.key.path === path)) ? checked.key : null;
+  return { isEncrypted: found?.isEncrypted ?? false, resolvedPath: found && found.path !== path ? found.path : null };
 }

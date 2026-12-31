@@ -40,6 +40,12 @@ test('sshCommand builds direct, jump and key commands', () => {
   });
 });
 
+test('sshCommand refuses a PPK key path instead of copying a command OpenSSH cannot use', () => {
+  const error = 'OpenSSH cannot read a PPK key. Convert it with PuTTYgen first.';
+  expect(sshCommand(server({ keyPath: '/home/deploy/keys/server.ppk' }))).toEqual({ error });
+  expect(sshCommand(server({ keyPath: '/home/deploy/keys/SERVER.PPK' }))).toEqual({ error });
+});
+
 test('sshCommand writes an IPv6 target bare and brackets an IPv6 jump host', () => {
   for (const host of ['2001:db8::1', '[2001:db8::1]']) {
     expect(sshCommand(server({ host, auth: 'agent', keyPath: '' }))).toEqual({ command: 'ssh -- deploy@2001:db8::1' });

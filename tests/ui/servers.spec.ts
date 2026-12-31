@@ -132,6 +132,31 @@ test('a passphrase is asked for only when the key has one', async ({ page }) => 
   await trust(page);
 });
 
+test('a public key path resolves to its private key and asks for its passphrase', async ({ page }) => {
+  const { port, lockedKeyPath } = await setup(page);
+  await page.goto('/');
+  await press(page, 'servers-add-button');
+  await fill(page, { host: '127.0.0.1', port: String(port), user: 'deploy', keyPath: `${lockedKeyPath}.pub`, name: 'pub-key' });
+  await expect(page.getByTestId('server-form-keyPath-input')).toHaveValue(lockedKeyPath);
+  await expect(page.getByTestId('server-form-secret-input')).toBeVisible();
+  await fill(page, { secret: 'open sesame' });
+  await press(page, 'server-form-save-connect-button');
+  await trust(page);
+});
+
+test('a public key with no matching private key shows the message under the field', async ({ page }) => {
+  const { port, lockedKeyPath, home } = await setup(page);
+  const orphan = join(home, '.ssh', 'unmatched.pub');
+  copyFileSync(`${lockedKeyPath}.pub`, orphan);
+  await page.goto('/');
+  await press(page, 'servers-add-button');
+  await fill(page, { host: '127.0.0.1', port: String(port), user: 'deploy', keyPath: orphan, name: 'orphan' });
+  await press(page, 'server-form-save-button');
+  await expect(page.getByTestId('server-form-keyPath-error')).toHaveText(
+    'No private key matches this public key. Put the private key beside the public key, or choose the private key instead.',
+  );
+});
+
 test('a server moves between groups, and is removed after a question', async ({ page }) => {
   const { keyPath } = await setup(page);
   await page.goto(inProject);

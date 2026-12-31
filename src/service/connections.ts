@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { Client, utils, type AuthenticationType, type AuthHandlerMiddleware, type ClientChannel, type ParsedKey, type ServerHostKeyAlgorithm, type SFTPWrapper } from 'ssh2';
+import { Client, type AuthenticationType, type AuthHandlerMiddleware, type ClientChannel, type ParsedKey, type ServerHostKeyAlgorithm, type SFTPWrapper } from 'ssh2';
 import { jumpIdentityOf, jumpInfoOf, type Connection, type JumpInfo, type StoredServer, type TypedSecret } from '../contract.ts';
 import { agentSocketPath, canReachAgent, CancellableAgent } from './agent.ts';
 import { messageOf, ServiceError } from './errors.ts';
@@ -24,9 +24,10 @@ import {
   jumpUnreachable,
   readJumpRecord,
 } from './jump.ts';
+import { needsPassphrase, parsePrivateKey } from './keys.ts';
 import { clearSecret, readSecret, storeSecret } from './secrets.ts';
 import { acquireServerChange, tryServerChange } from './server-lock.ts';
-import { expandHome, needsPassphrase } from './ssh-config.ts';
+import { expandHome } from './ssh-config.ts';
 import { changeServers, findServer, isSameTarget, readServers } from './store.ts';
 import { endOf, openShell, type Shell } from './terminal.ts';
 
@@ -334,12 +335,14 @@ function startAttempt(id: string) {
               if (passphrase === null) {
                 return stop({ status: 'secret', isWrong: false, jump: jumpInfoOf(found) });
               }
-              key = utils.parseKey(content, passphrase);
+              key = await parsePrivateKey(content, passphrase);
+              if (!isCurrent()) return;
               if (key instanceof Error || !key.isPrivateKey()) {
                 return stop({ status: 'secret', isWrong: true, jump: jumpInfoOf(found) });
               }
             } else {
-              key = utils.parseKey(content);
+              key = await parsePrivateKey(content);
+              if (!isCurrent()) return;
               if (key instanceof Error || !key.isPrivateKey()) return failPair(jumpKeyUnusable(found));
             }
             jumpCredential = { auth: 'key', key };
@@ -392,7 +395,8 @@ function startAttempt(id: string) {
           const passphrase = needsPassphrase(content) ? await getSecret() : undefined;
           if (!isCurrent()) return;
           if (passphrase === null) return stop({ status: 'secret', isWrong: false });
-          const key = utils.parseKey(content, passphrase);
+          const key = await parsePrivateKey(content, passphrase);
+          if (!isCurrent()) return;
           if (key instanceof Error && passphrase !== undefined) return stop({ status: 'secret', isWrong: true });
           if (key instanceof Error || !key.isPrivateKey()) return fail('Could not read the key', `${server.keyPath} cannot be used. Choose a private key in Edit server.`);
           targetAuthHandler = signInWithKey(server.user, key, onTargetRefused);

@@ -253,7 +253,18 @@ test('a form with mistakes is refused by field and saves nothing', async () => {
   expect(Object.keys(body.error?.fields ?? {}).toSorted()).toEqual(['host', 'port', 'user']);
   const empty = await service.save({ id: 'bad', auth: 'password', user: '', secret: { kind: 'set', value: '' } });
   expect(Object.keys(empty.body.error?.fields ?? {}).toSorted()).toEqual(['secret', 'user']);
-  const missing = await service.save({ id: 'bad', keyPath: `${sshd.keyPath}.pub` });
+  const folder = temporaryFolder();
+  const orphan = join(folder, 'orphan.pub');
+  writeFileSync(orphan, readFileSync(`${sshd.keyPath}.pub`));
+  try {
+    const unmatched = await service.save({ id: 'bad', keyPath: orphan });
+    expect(unmatched.body.error?.fields).toEqual({
+      keyPath: 'No private key matches this public key. Put the private key beside the public key, or choose the private key instead.',
+    });
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+  const missing = await service.save({ id: 'bad', keyPath: join(service.dataFolder, 'no-such-key') });
   expect(missing.body.error?.fields).toEqual({ keyPath: 'No private key here. Check the path or choose a key.' });
   expect(service.server('bad')).rejects.toThrow('no server bad');
 });

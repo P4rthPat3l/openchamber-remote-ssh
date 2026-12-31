@@ -129,9 +129,23 @@ test('a locked passphrase, a missing key and an unreachable port say what failed
   const noSecret = await started({ probe: 'key-missing', user: 'admin', auth: 'password', keyPath: '', secret: { kind: 'none' } });
   expect(noSecret.status).toBe(400);
   expect(noSecret.body.error?.fields).toEqual({ secret: 'Type the password to test.' });
-  const notKey = await started({ probe: 'key-bad', keyPath: `${sshd.keyPath}.pub` });
-  expect(notKey.status).toBe(400);
-  expect(notKey.body.error?.fields).toEqual({ keyPath: 'No private key here. Check the path or choose a key.' });
+  const pub = await started({ probe: 'key-pub', keyPath: `${sshd.keyPath}.pub` });
+  expect(pub.status).toBe(200);
+  expect(pub.body.status).toBe('trust');
+  await close('key-pub');
+
+  const folder = temporaryFolder();
+  const orphan = join(folder, 'orphan.pub');
+  writeFileSync(orphan, readFileSync(`${sshd.keyPath}.pub`));
+  try {
+    const notKey = await started({ probe: 'key-bad', keyPath: orphan });
+    expect(notKey.status).toBe(400);
+    expect(notKey.body.error?.fields).toEqual({
+      keyPath: 'No private key matches this public key. Put the private key beside the public key, or choose the private key instead.',
+    });
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
 
   const noPassphrase = await started({ probe: 'key-locked-none', keyPath: sshd.lockedKeyPath, secret: { kind: 'none' } });
   expect(noPassphrase.status).toBe(400);

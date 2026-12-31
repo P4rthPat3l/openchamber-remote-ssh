@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { Client, utils, type ClientChannel, type ParsedKey, type SFTPWrapper } from 'ssh2';
+import { Client, type ClientChannel, type ParsedKey, type SFTPWrapper } from 'ssh2';
 import { jumpIdentityOf, type ListAnswer, type ProbeAnswer, type ProbeListRequest, type ProbeStartRequest, type StoredServer } from '../contract.ts';
 import { agentSocketPath, canReachAgent, CancellableAgent } from './agent.ts';
 import { AGENT_UNAVAILABLE_MESSAGE, agentRefusedMessage, explain, hostKeyOrder, secondStepMessage, signInWithAgent, signInWithKey, signInWithPassword, type OnRefused } from './connections.ts';
@@ -23,9 +23,10 @@ import {
   jumpUnreachable,
   readJumpRecord,
 } from './jump.ts';
+import { keyProblemMessage, needsPassphrase, parsePrivateKey, resolveKey } from './keys.ts';
 import { readSecret } from './secrets.ts';
 import { isSameTarget, readServers } from './store.ts';
-import { expandHome, needsPassphrase, readKey } from './ssh-config.ts';
+import { expandHome } from './ssh-config.ts';
 
 const CONNECT_TIMEOUT = 8_000;
 const SECRET_TIMEOUT = 3_000;
@@ -141,13 +142,13 @@ function missingSecret(auth: Target['auth']): ServiceError {
   return new ServiceError('BAD_FIELD', message, { secret: message });
 }
 
-async function secretValue(request: ProbeStartRequest, saved: StoredServer | undefined): Promise<string | undefined> {
+async function secretValue(request: ProbeStartRequest, target: Target, saved: StoredServer | undefined): Promise<string | undefined> {
   if (request.secret.kind === 'typed') return request.secret.value;
   if (request.secret.kind === 'none') return undefined;
-  if (!saved || !saved.hasSecret || !isSameTarget(saved, request)) throw missingSecret(request.auth);
+  if (!saved || !saved.hasSecret || !isSameTarget(saved, target)) throw missingSecret(target.auth);
   // A locked keyring must not hold the test request open.
   const value = await readSecret(saved.id, SECRET_TIMEOUT);
-  if (!value) throw missingSecret(request.auth);
+  if (!value) throw missingSecret(target.auth);
   return value;
 }
 
@@ -188,27 +189,32 @@ function closeExistingProbe(id: string): void {
 
 async function startProbeRun(request: ProbeStartRequest, run: symbol, state: RunState): Promise<ProbeAnswer> {
   const isCurrentRun = () => runs.get(request.probe) === run;
-  if (request.auth === 'key' && !(await readKey(request.keyPath))) {
-    throw new ServiceError('BAD_FIELD', 'The key was not found.', { keyPath: 'No private key here. Check the path or choose a key.' });
+  let keyPath = request.keyPath;
+  if (request.auth === 'key') {
+    const resolved = await resolveKey(keyPath);
+    if (!isCurrentRun()) throw new ServiceError('STALE', 'This test was cancelled. Test again.');
+    if (!resolved.ok) throw new ServiceError('BAD_FIELD', 'The key was not found.', { keyPath: keyProblemMessage(resolved.problem) });
+    keyPath = resolved.key.path;
   }
   const saved = readServers().find((server) => server.id === request.id);
-  const target: Target = { host: request.host, port: request.port, user: request.user, auth: request.auth, keyPath: request.keyPath, jumpId: request.jumpId };
+  const target: Target = { host: request.host, port: request.port, user: request.user, auth: request.auth, keyPath, jumpId: request.jumpId };
   let targetCredentials: TargetCredentials;
   let targetCredentialKey: string;
   if (request.auth === 'password') {
-    const password = await secretValue(request, saved);
+    const password = await secretValue(request, target, saved);
     if (!password) throw missingSecret('password');
     targetCredentials = { auth: 'password', password };
     targetCredentialKey = hash('password', password);
   } else if (request.auth === 'key') {
-    const content = await readFile(expandHome(request.keyPath)).catch(() => null);
-    if (!content) throw new ServiceError('BAD_FIELD', 'The key was not found.', { keyPath: 'No private key here. Check the path or choose a key.' });
+    const content = await readFile(expandHome(target.keyPath)).catch(() => null);
+    if (!content) throw new ServiceError('BAD_FIELD', 'The key was not found.', { keyPath: keyProblemMessage('missing') });
     const isEncrypted = needsPassphrase(content);
-    const passphrase = isEncrypted ? await secretValue(request, saved) : undefined;
+    const passphrase = isEncrypted ? await secretValue(request, target, saved) : undefined;
     if (isEncrypted && !passphrase) throw missingSecret('key');
-    const parsed = utils.parseKey(content, passphrase);
+    const parsed = await parsePrivateKey(content, passphrase);
+    if (!isCurrentRun()) throw new ServiceError('STALE', 'This test was cancelled. Test again.');
     if (parsed instanceof Error || !parsed.isPrivateKey()) {
-      const message = parsed instanceof Error && isEncrypted ? `The passphrase did not open ${request.keyPath}.` : `${request.keyPath} cannot be used. Choose a private key in Edit server.`;
+      const message = parsed instanceof Error && isEncrypted ? `The passphrase did not open ${target.keyPath}.` : `${target.keyPath} cannot be used. Choose a private key in Edit server.`;
       return { status: 'failed', title: 'Could not read the key', message };
     }
     targetCredentials = { auth: 'key', key: parsed };
@@ -330,7 +336,11 @@ async function startProbeRun(request: ProbeStartRequest, run: symbol, state: Run
             closeExistingProbe(request.probe);
             return { status: 'jump-secret', kind: 'passphrase', isWrong: false, identity };
           }
-          const key = utils.parseKey(content, passphrase);
+          const key = await parsePrivateKey(content, passphrase);
+          if (!isCurrentRun()) {
+            closeTargetAgent();
+            throw new ServiceError('STALE', 'This test was cancelled. Test again.');
+          }
           if (key instanceof Error || !key.isPrivateKey()) {
             closeTargetAgent();
             closeExistingProbe(request.probe);
@@ -338,7 +348,11 @@ async function startProbeRun(request: ProbeStartRequest, run: symbol, state: Run
           }
           jumpAuth = { auth: 'key', key };
         } else {
-          const key = utils.parseKey(content);
+          const key = await parsePrivateKey(content);
+          if (!isCurrentRun()) {
+            closeTargetAgent();
+            throw new ServiceError('STALE', 'This test was cancelled. Test again.');
+          }
           if (key instanceof Error || !key.isPrivateKey()) {
             closeTargetAgent();
             closeExistingProbe(request.probe);

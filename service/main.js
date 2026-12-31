@@ -24828,9 +24828,9 @@ var jumpInfoOf = (server) => ({
 var jumpIdentityOf = (jump) => JSON.stringify([jump.id, jump.host, jump.port, jump.user, jump.auth, jump.keyPath, jump.trust?.fingerprint ?? null]);
 
 // src/service/connections.ts
-var import_ssh23 = __toESM(require_lib2(), 1);
-import { createHash, randomUUID as randomUUID2 } from "node:crypto";
-import { readFile as readFile2 } from "node:fs/promises";
+var import_ssh24 = __toESM(require_lib2(), 1);
+import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
+import { readFile as readFile3 } from "node:fs/promises";
 
 // src/service/agent.ts
 var import_ssh2 = __toESM(require_lib2(), 1);
@@ -25441,20 +25441,319 @@ async function readJumpRecord(jumpId, options = {}) {
   }
 }
 
-// src/service/ssh-config.ts
+// src/service/keys.ts
+var import_ssh23 = __toESM(require_lib2(), 1);
+import { readdir, readFile as readFile2, stat } from "node:fs/promises";
+import { homedir as homedir2 } from "node:os";
+import { basename, dirname, join as join4 } from "node:path";
+
+// src/service/ppk.ts
 var import_ssh22 = __toESM(require_lib2(), 1);
+import { argon2, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+var SUPPORTED = new Set(["ssh-rsa", "ssh-dss", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-ed25519"]);
+var PPK_PREFIX = "PuTTY-User-Key-File-";
+var MAX_MEMORY = 1048576;
+var MAX_PASSES = 1000;
+var MAX_PARALLELISM = 64;
+var isPpk = (content) => content.subarray(0, PPK_PREFIX.length).toString("latin1") === PPK_PREFIX;
+function readSshString(buffer, offset) {
+  if (offset < 0 || offset + 4 > buffer.length)
+    return null;
+  const length = buffer.readUInt32BE(offset);
+  const start = offset + 4;
+  if (length > buffer.length - start)
+    return null;
+  return { value: buffer.subarray(start, start + length), next: start + length };
+}
+var sshString = (value) => {
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(value.length);
+  return Buffer.concat([length, value]);
+};
+var uint32 = (value) => {
+  const buffer = Buffer.alloc(4);
+  buffer.writeUInt32BE(value);
+  return buffer;
+};
+function mpint(value) {
+  let start = 0;
+  while (start < value.length - 1 && value[start] === 0)
+    start += 1;
+  const trimmed = value.subarray(start);
+  return sshString(trimmed[0] !== undefined && (trimmed[0] & 128) !== 0 ? Buffer.concat([Buffer.from([0]), trimmed]) : trimmed);
+}
+function parseOuter(content) {
+  const lines = content.toString("latin1").split(/\r\n|\n|\r/);
+  let line = 0;
+  const header = /^PuTTY-User-Key-File-(2|3): (.+)$/.exec(lines[line++] ?? "");
+  if (!header)
+    return null;
+  const version = Number(header[1]);
+  if (version !== 2 && version !== 3)
+    return null;
+  const algorithm = header[2] ?? "";
+  if (!SUPPORTED.has(algorithm))
+    return null;
+  const field = (name) => {
+    const current = lines[line++];
+    const prefix = `${name}:`;
+    if (current === undefined || !current.startsWith(prefix))
+      return null;
+    const rest = current.slice(prefix.length);
+    if (rest !== "" && !rest.startsWith(" "))
+      return null;
+    return rest.startsWith(" ") ? rest.slice(1) : "";
+  };
+  const encryptionText = field("Encryption");
+  if (encryptionText !== "none" && encryptionText !== "aes256-cbc")
+    return null;
+  const encryption = encryptionText;
+  const comment = field("Comment");
+  if (comment === null)
+    return null;
+  const count = (name) => {
+    const value = field(name);
+    if (value === null || !/^\d+$/.test(value))
+      return null;
+    const number = Number(value);
+    return Number.isSafeInteger(number) ? number : null;
+  };
+  const blob = (name) => {
+    const countLines = count(`${name}-Lines`);
+    if (countLines === null || countLines < 1 || countLines > lines.length - line)
+      return null;
+    const base64 = lines.slice(line, line + countLines);
+    line += countLines;
+    if (!base64.every((row) => /^[A-Za-z0-9+/=]+$/.test(row)))
+      return null;
+    return Buffer.from(base64.join(""), "base64");
+  };
+  const publicBlob = blob("Public");
+  if (!publicBlob)
+    return null;
+  const type = readSshString(publicBlob, 0);
+  if (!type || type.value.toString("latin1") !== algorithm)
+    return null;
+  let kdf = null;
+  if (version === 3 && encryption !== "none") {
+    const flavour = field("Key-Derivation");
+    const algorithms = { Argon2d: "argon2d", Argon2i: "argon2i", Argon2id: "argon2id" };
+    const argon2Algorithm = flavour === null ? undefined : algorithms[flavour];
+    const memory = count("Argon2-Memory");
+    const passes = count("Argon2-Passes");
+    const parallelism = count("Argon2-Parallelism");
+    const saltText = field("Argon2-Salt");
+    if (argon2Algorithm === undefined || memory === null || passes === null || parallelism === null || saltText === null || memory < 8 * parallelism || memory > MAX_MEMORY || passes < 1 || passes > MAX_PASSES || parallelism < 1 || parallelism > MAX_PARALLELISM || !/^(?:[0-9a-fA-F]{2})+$/.test(saltText)) {
+      return null;
+    }
+    const salt = Buffer.from(saltText, "hex");
+    if (salt.length < 8 || salt.length > 64)
+      return null;
+    kdf = { algorithm: argon2Algorithm, memory, passes, parallelism, salt };
+  }
+  const privateBlob = blob("Private");
+  if (!privateBlob)
+    return null;
+  const macText = field("Private-MAC");
+  if (macText === null || !/^[0-9a-fA-F]+$/.test(macText))
+    return null;
+  const macLength = version === 3 ? 64 : 40;
+  if (macText.length !== macLength)
+    return null;
+  return { version, algorithm, encryption, comment, publicBlob, kdf, privateBlob, mac: Buffer.from(macText, "hex") };
+}
+function readPpkInfo(content) {
+  const ppk = parseOuter(content);
+  if (!ppk)
+    return null;
+  if (ppk.encryption === "none") {
+    const macKey = ppk.version === 3 ? Buffer.alloc(0) : createHash("sha1").update("putty-private-key-file-mac-key").digest();
+    if (!checkMac(ppk, ppk.privateBlob, macKey))
+      return null;
+  }
+  return { version: ppk.version, algorithm: ppk.algorithm, isEncrypted: ppk.encryption !== "none", publicBlob: ppk.publicBlob };
+}
+function deriveKeys(ppk, passphrase) {
+  if (ppk.encryption === "none") {
+    const macKey = ppk.version === 3 ? Buffer.alloc(0) : createHash("sha1").update("putty-private-key-file-mac-key").digest();
+    return Promise.resolve({ key: null, iv: null, macKey });
+  }
+  if (ppk.version === 2) {
+    const bytes = Buffer.from(passphrase, "utf8");
+    const first = createHash("sha1").update(uint32(0)).update(bytes).digest();
+    const second = createHash("sha1").update(uint32(1)).update(bytes).digest();
+    const macKey = createHash("sha1").update("putty-private-key-file-mac-key").update(bytes).digest();
+    return Promise.resolve({ key: Buffer.concat([first, second]).subarray(0, 32), iv: Buffer.alloc(16), macKey });
+  }
+  if (!ppk.kdf)
+    return Promise.resolve({ key: null, iv: null, macKey: Buffer.alloc(0) });
+  const parameters = {
+    message: Buffer.from(passphrase, "utf8"),
+    nonce: ppk.kdf.salt,
+    parallelism: ppk.kdf.parallelism,
+    tagLength: 80,
+    memory: ppk.kdf.memory,
+    passes: ppk.kdf.passes
+  };
+  return new Promise((resolve, reject) => {
+    argon2(ppk.kdf?.algorithm ?? "argon2id", parameters, (error, derived) => {
+      if (error)
+        return reject(error);
+      resolve({ key: derived.subarray(0, 32), iv: derived.subarray(32, 48), macKey: derived.subarray(48, 80) });
+    });
+  });
+}
+function checkMac(ppk, privatePlain, macKey) {
+  const fields = [ppk.algorithm, ppk.encryption, ppk.comment].map((text) => sshString(Buffer.from(text, "latin1")));
+  const data = Buffer.concat([...fields, sshString(ppk.publicBlob), sshString(privatePlain)]);
+  const digest = createHmac(ppk.version === 3 ? "sha256" : "sha1", macKey).update(data).digest();
+  return digest.length === ppk.mac.length && timingSafeEqual(digest, ppk.mac);
+}
+function toOpenSsh(ppk, privatePlain) {
+  let publicPosition = 0;
+  let privatePosition = 0;
+  const publicString = () => {
+    const field = readSshString(ppk.publicBlob, publicPosition);
+    if (!field)
+      throw new Error("The PPK public key is damaged.");
+    publicPosition = field.next;
+    return field.value;
+  };
+  const privateMpint = () => {
+    const field = readSshString(privatePlain, privatePosition);
+    if (!field)
+      throw new Error("The PPK private key is damaged.");
+    privatePosition = field.next;
+    return mpint(field.value);
+  };
+  const privateString = () => {
+    const field = readSshString(privatePlain, privatePosition);
+    if (!field)
+      throw new Error("The PPK private key is damaged.");
+    privatePosition = field.next;
+    return field.value;
+  };
+  const type = publicString().toString("latin1");
+  let publicBlob;
+  let fields;
+  if (type === "ssh-rsa") {
+    const exponent = publicString();
+    const modulus = publicString();
+    const exponentMpint = mpint(exponent);
+    const modulusMpint = mpint(modulus);
+    const d = privateMpint();
+    const p = privateMpint();
+    const q = privateMpint();
+    const inverse = privateMpint();
+    publicBlob = Buffer.concat([sshString(Buffer.from(type)), exponentMpint, modulusMpint]);
+    fields = [modulusMpint, exponentMpint, d, inverse, p, q];
+  } else if (type === "ssh-dss") {
+    const p = publicString();
+    const q = publicString();
+    const g = publicString();
+    const y = publicString();
+    const x = privateMpint();
+    publicBlob = Buffer.concat([sshString(Buffer.from(type)), ...[p, q, g, y].map((value) => mpint(value))]);
+    fields = [mpint(p), mpint(q), mpint(g), mpint(y), x];
+  } else if (type.startsWith("ecdsa-sha2-")) {
+    const curve = publicString();
+    const point = publicString();
+    const d = privateMpint();
+    publicBlob = Buffer.concat([sshString(Buffer.from(type)), sshString(curve), sshString(point)]);
+    fields = [sshString(curve), sshString(point), d];
+  } else if (type === "ssh-ed25519") {
+    const point = publicString();
+    if (point.length !== 32)
+      throw new Error("The PPK public key is damaged.");
+    const seed = privateString();
+    if (seed.length !== 32)
+      throw new Error("The PPK private key is damaged.");
+    publicBlob = Buffer.concat([sshString(Buffer.from(type)), sshString(point)]);
+    fields = [sshString(point), sshString(Buffer.concat([seed, point]))];
+  } else {
+    throw new Error("This PPK key type is not supported.");
+  }
+  if (!publicBlob.equals(ppk.publicBlob))
+    throw new Error("The PPK key is damaged.");
+  const check = randomBytes(4);
+  let privateBlock = Buffer.concat([
+    check,
+    check,
+    sshString(Buffer.from(type)),
+    ...fields,
+    sshString(Buffer.from(ppk.comment, "latin1"))
+  ]);
+  const paddingLength = (8 - privateBlock.length % 8) % 8;
+  const padding = Buffer.from(Array.from({ length: paddingLength }, (_, index) => index + 1));
+  privateBlock = Buffer.concat([privateBlock, padding]);
+  const container = Buffer.concat([
+    Buffer.from("openssh-key-v1\x00", "latin1"),
+    sshString(Buffer.from("none")),
+    sshString(Buffer.from("none")),
+    sshString(Buffer.alloc(0)),
+    uint32(1),
+    sshString(publicBlob),
+    sshString(privateBlock)
+  ]);
+  const base64 = container.toString("base64").match(/.{1,70}/g)?.join(`
+`) ?? "";
+  return `-----BEGIN OPENSSH PRIVATE KEY-----
+${base64}
+-----END OPENSSH PRIVATE KEY-----`;
+}
+async function parsePpkKey(content, passphrase) {
+  const ppk = parseOuter(content);
+  if (!ppk)
+    return new Error("This PPK key cannot be used.");
+  if (ppk.encryption !== "none" && passphrase === undefined) {
+    return new Error("Encrypted PPK private key detected, but no passphrase given");
+  }
+  let keys;
+  try {
+    keys = await deriveKeys(ppk, passphrase ?? "");
+  } catch (error) {
+    return error instanceof Error ? error : new Error("The PPK key could not be opened.");
+  }
+  let privatePlain = ppk.privateBlob;
+  if (ppk.encryption === "aes256-cbc" && keys.key && keys.iv) {
+    if (privatePlain.length % 16 !== 0 || privatePlain.length === 0)
+      return new Error("The PPK private key is damaged.");
+    try {
+      const decipher = createDecipheriv("aes-256-cbc", keys.key, keys.iv);
+      decipher.setAutoPadding(false);
+      privatePlain = Buffer.concat([decipher.update(privatePlain), decipher.final()]);
+    } catch {
+      return new Error("The passphrase did not open this PPK key.");
+    }
+  }
+  if (!checkMac(ppk, privatePlain, keys.macKey)) {
+    return new Error(ppk.encryption === "none" ? "The PPK key is damaged." : "The passphrase did not open this PPK key.");
+  }
+  let openssh;
+  try {
+    openssh = toOpenSsh(ppk, privatePlain);
+  } catch (error) {
+    return error instanceof Error ? error : new Error("The PPK key is damaged.");
+  }
+  const parsed = import_ssh22.utils.parseKey(openssh);
+  if (parsed instanceof Error)
+    return new Error("This PPK key cannot be used.");
+  if (!parsed.isPrivateKey())
+    return new Error("This PPK key cannot be used.");
+  if (!parsed.getPublicSSH().equals(ppk.publicBlob))
+    return new Error("The PPK key is damaged.");
+  return parsed;
+}
+
+// src/service/ssh-config.ts
 import { existsSync as existsSync3, globSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join as join3, resolve } from "node:path";
 var folder = join3(homedir(), ".ssh");
 var config2 = join3(folder, "config");
 var expandHome = (path) => path.replace(/^~(?=\/)/, homedir());
 var shortenHome = (path) => path.startsWith(`${homedir()}/`) ? `~${path.slice(homedir().length)}` : path;
-var needsPassphrase = (key) => {
-  const parsed = import_ssh22.utils.parseKey(key);
-  return parsed instanceof Error && parsed.message.includes("no passphrase given");
-};
 async function readNames(file, seen) {
   if (seen.has(file))
     return [];
@@ -25491,16 +25790,197 @@ async function readHosts() {
   const hosts = await Promise.all([...names].map(readHost));
   return hosts.filter((host) => host !== null);
 }
-async function readKey(path) {
-  const content = await readFile(expandHome(path)).catch(() => null);
-  if (!content?.subarray(0, 100).includes("PRIVATE KEY"))
+
+// src/service/keys.ts
+var MAX_KEY_FILE = 1024 * 1024;
+var keyProblemMessage = (problem) => problem === "no-match" ? "No private key matches this public key. Put the private key beside the public key, or choose the private key instead." : "No private key here. Check the path or choose a key.";
+function opensshPublicBlob(content) {
+  const text = content.toString("latin1").trim();
+  const match = /^-----BEGIN OPENSSH PRIVATE KEY-----\r?\n([\s\S]+?)\r?\n-----END OPENSSH PRIVATE KEY-----$/.exec(text);
+  if (!match)
     return null;
-  return { path, isEncrypted: needsPassphrase(content) };
+  const data = Buffer.from(match[1] ?? "", "base64");
+  if (data.length < 15 || data.subarray(0, 15).toString("latin1") !== "openssh-key-v1\x00")
+    return null;
+  let position = 15;
+  for (let index = 0;index < 3; index += 1) {
+    const field = readSshString(data, position);
+    if (!field)
+      return null;
+    position = field.next;
+  }
+  if (position + 4 > data.length)
+    return null;
+  const count = data.readUInt32BE(position);
+  position += 4;
+  if (count < 1)
+    return null;
+  return readSshString(data, position)?.value ?? null;
+}
+function needsPassphrase(content) {
+  if (isPpk(content))
+    return readPpkInfo(content)?.isEncrypted ?? false;
+  const parsed = import_ssh23.utils.parseKey(content);
+  return parsed instanceof Error && parsed.message.includes("no passphrase given");
+}
+function privateKeyInfo(content) {
+  if (isPpk(content)) {
+    const info = readPpkInfo(content);
+    return info ? { kind: "ppk", isEncrypted: info.isEncrypted, publicBlob: info.publicBlob } : null;
+  }
+  if (!content.subarray(0, 100).includes("PRIVATE KEY"))
+    return null;
+  const parsed = import_ssh23.utils.parseKey(content);
+  if (!(parsed instanceof Error) && parsed.isPrivateKey())
+    return { kind: "pem", isEncrypted: false, publicBlob: parsed.getPublicSSH() };
+  const isEncrypted = parsed instanceof Error && parsed.message.includes("no passphrase given");
+  return { kind: "pem", isEncrypted, publicBlob: opensshPublicBlob(content) };
+}
+function rfc4716Blob(text) {
+  const lines = text.split(/\r\n|\n|\r/).map((line) => line.trimEnd());
+  if (lines[0]?.trim() !== "---- BEGIN SSH2 PUBLIC KEY ----")
+    return null;
+  let index = 1;
+  while (index < lines.length) {
+    const line = lines[index]?.trim() ?? "";
+    if (!/^[\x21-\x39\x3B-\x7E]+:/.test(line))
+      break;
+    let header = line;
+    index += 1;
+    while (header.endsWith("\\") && index < lines.length) {
+      header = lines[index]?.trim() ?? "";
+      index += 1;
+    }
+  }
+  const base64 = [];
+  for (;index < lines.length; index += 1) {
+    const line = lines[index]?.trim() ?? "";
+    if (line === "---- END SSH2 PUBLIC KEY ----")
+      break;
+    if (line === "")
+      continue;
+    if (!/^[A-Za-z0-9+/=]+$/.test(line))
+      return null;
+    base64.push(line);
+  }
+  if (lines[index]?.trim() !== "---- END SSH2 PUBLIC KEY ----")
+    return null;
+  const blob = Buffer.from(base64.join(""), "base64");
+  const type = readSshString(blob, 0);
+  return type && type.value.length > 0 ? blob : null;
+}
+function publicKeyBlob(content) {
+  const text = content.toString("utf8").replace(/^\uFEFF/, "").trim();
+  if (text.startsWith("---- BEGIN SSH2 PUBLIC KEY ----"))
+    return rfc4716Blob(text);
+  const first = text.split(/\r\n|\n|\r/).find((line) => line.trim() !== "");
+  if (!first)
+    return null;
+  const match = /^(\S+)\s+([A-Za-z0-9+/=]+)(?:\s.*)?$/.exec(first.trim());
+  if (!match)
+    return null;
+  const blob = Buffer.from(match[2] ?? "", "base64");
+  const type = readSshString(blob, 0);
+  return type && type.value.toString("latin1") === match[1] ? blob : null;
+}
+async function readCandidate(folder, name) {
+  const path = join4(folder, name);
+  const info = await stat(path).catch(() => null);
+  if (!info?.isFile() || info.size > MAX_KEY_FILE)
+    return null;
+  return readFile2(path).catch(() => null);
+}
+function compareCandidates(pubName) {
+  const stem = pubName.toLowerCase().endsWith(".pub") ? pubName.slice(0, -4) : pubName;
+  const rank = (name) => stem !== "" && name === stem ? 0 : stem !== "" && name.startsWith(`${stem}.`) ? 1 : 2;
+  return (one, other) => {
+    const byRank = rank(one) - rank(other);
+    if (byRank !== 0)
+      return byRank;
+    const byFormat = Number(/\.ppk$/i.test(one)) - Number(/\.ppk$/i.test(other));
+    if (byFormat !== 0)
+      return byFormat;
+    return one < other ? -1 : one > other ? 1 : 0;
+  };
+}
+async function folderNames(folder, pubName, excludeName) {
+  const entries = await readdir(folder, { withFileTypes: true }).catch(() => []);
+  return entries.filter((entry) => !entry.isDirectory() && !entry.isFIFO() && !entry.isSocket() && !entry.isBlockDevice() && !entry.isCharacterDevice()).map((entry) => entry.name).filter((name) => name !== excludeName).toSorted(compareCandidates(pubName));
+}
+async function scanFolder(folder, displayPath, pubName, target, allowFallback, excludeName) {
+  const stem = pubName.toLowerCase().endsWith(".pub") ? pubName.slice(0, -4) : pubName;
+  let fallback = null;
+  for (const name of await folderNames(folder, pubName, excludeName)) {
+    const content = await readCandidate(folder, name);
+    if (!content)
+      continue;
+    const info = privateKeyInfo(content);
+    if (!info)
+      continue;
+    if (info.publicBlob) {
+      if (info.publicBlob.equals(target))
+        return { match: { path: displayPath(name), isEncrypted: info.isEncrypted }, fallback: null };
+      continue;
+    }
+    if (allowFallback && info.isEncrypted && stem !== "" && (name === stem || name.startsWith(`${stem}.`))) {
+      fallback ??= { path: displayPath(name), isEncrypted: info.isEncrypted };
+    }
+  }
+  return { match: null, fallback };
+}
+async function findMatchingKey(publicPath, target) {
+  const displayFolder = dirname(publicPath);
+  const folder = displayFolder === "~" ? homedir2() : expandHome(displayFolder);
+  const publicName = basename(publicPath);
+  const local = await scanFolder(folder, (name) => join4(displayFolder, name), publicName, target, true, publicName);
+  if (local.match)
+    return local.match;
+  const sshFolder = join4(homedir2(), ".ssh");
+  if (folder !== sshFolder) {
+    const home = await scanFolder(sshFolder, (name) => `~/.ssh/${name}`, publicName, target, false, null);
+    if (home.match)
+      return home.match;
+  }
+  return local.fallback;
+}
+async function resolveKey(path) {
+  const expanded = path === "~" ? homedir2() : expandHome(path);
+  const content = await readFile2(expanded).catch(() => null);
+  if (!content)
+    return { ok: false, problem: "missing" };
+  if (content.length > MAX_KEY_FILE)
+    return { ok: false, problem: "unusable" };
+  const privateKey = privateKeyInfo(content);
+  if (privateKey)
+    return { ok: true, key: { path, isEncrypted: privateKey.isEncrypted } };
+  const target = publicKeyBlob(content);
+  if (!target)
+    return { ok: false, problem: "unusable" };
+  const match = await findMatchingKey(path, target);
+  return match ? { ok: true, key: match } : { ok: false, problem: "no-match" };
+}
+async function readKey(path) {
+  const resolved = await resolveKey(path);
+  return resolved.ok ? resolved.key : null;
 }
 async function readKeys() {
-  const names = await readdir(folder).catch(() => []);
-  const keys = await Promise.all(names.toSorted().map((name) => readKey(`~/.ssh/${name}`)));
+  const folder = join4(homedir2(), ".ssh");
+  const names = (await readdir(folder).catch(() => [])).toSorted();
+  const keys = await Promise.all(names.map(async (name) => {
+    if (name.toLowerCase().endsWith(".pub"))
+      return null;
+    const content = await readCandidate(folder, name);
+    if (!content)
+      return null;
+    const info = privateKeyInfo(content);
+    return info ? { path: `~/.ssh/${name}`, isEncrypted: info.isEncrypted } : null;
+  }));
   return keys.filter((key) => key !== null);
+}
+async function parsePrivateKey(content, passphrase) {
+  if (isPpk(content))
+    return parsePpkKey(content, passphrase);
+  return import_ssh23.utils.parseKey(content, passphrase);
 }
 
 // src/service/terminal.ts
@@ -25873,7 +26353,7 @@ function startAttempt(id) {
             }
             jumpCredential = { auth: "password", password };
           } else if (found.auth === "key") {
-            const content = await readFile2(expandHome(found.keyPath)).catch(() => null);
+            const content = await readFile3(expandHome(found.keyPath)).catch(() => null);
             if (!isCurrent())
               return;
             if (!content)
@@ -25884,12 +26364,16 @@ function startAttempt(id) {
               if (passphrase === null) {
                 return stop({ status: "secret", isWrong: false, jump: jumpInfoOf(found) });
               }
-              key = import_ssh23.utils.parseKey(content, passphrase);
+              key = await parsePrivateKey(content, passphrase);
+              if (!isCurrent())
+                return;
               if (key instanceof Error || !key.isPrivateKey()) {
                 return stop({ status: "secret", isWrong: true, jump: jumpInfoOf(found) });
               }
             } else {
-              key = import_ssh23.utils.parseKey(content);
+              key = await parsePrivateKey(content);
+              if (!isCurrent())
+                return;
               if (key instanceof Error || !key.isPrivateKey())
                 return failPair(jumpKeyUnusable(found));
             }
@@ -25944,7 +26428,7 @@ function startAttempt(id) {
             return stop({ status: "secret", isWrong: false });
           targetAuthHandler = signInWithPassword(server.user, password, onTargetRefused);
         } else {
-          const content = await readFile2(expandHome(server.keyPath)).catch(() => null);
+          const content = await readFile3(expandHome(server.keyPath)).catch(() => null);
           if (!isCurrent())
             return;
           if (!content)
@@ -25954,7 +26438,9 @@ function startAttempt(id) {
             return;
           if (passphrase === null)
             return stop({ status: "secret", isWrong: false });
-          const key = import_ssh23.utils.parseKey(content, passphrase);
+          const key = await parsePrivateKey(content, passphrase);
+          if (!isCurrent())
+            return;
           if (key instanceof Error && passphrase !== undefined)
             return stop({ status: "secret", isWrong: true });
           if (key instanceof Error || !key.isPrivateKey())
@@ -26036,7 +26522,7 @@ function startAttempt(id) {
         keepaliveCountMax: 3,
         algorithms: { serverHostKey: hostKeyOrder(server.trust?.type) },
         hostVerifier: (key) => {
-          const fingerprint = `SHA256:${createHash("sha256").update(key).digest("base64").replace(/=+$/, "")}`;
+          const fingerprint = `SHA256:${createHash2("sha256").update(key).digest("base64").replace(/=+$/, "")}`;
           if (server.trust?.fingerprint === fingerprint)
             return true;
           if (isCurrent()) {
@@ -26050,7 +26536,7 @@ function startAttempt(id) {
       client.connect(options);
     };
     if (jump && jumpCredential) {
-      const jumpClient = new import_ssh23.Client;
+      const jumpClient = new import_ssh24.Client;
       entry.jumpClient = jumpClient;
       phase = "jump";
       let isJumpMismatch = false;
@@ -26075,7 +26561,7 @@ function startAttempt(id) {
           channel.on("error", (channelError) => jumpGone(channelError));
           channel.on("close", () => jumpGone());
           phase = "target";
-          const client = new import_ssh23.Client;
+          const client = new import_ssh24.Client;
           attachTarget(client, channel);
         });
       });
@@ -26089,7 +26575,7 @@ function startAttempt(id) {
         keepaliveCountMax: 3,
         algorithms: { serverHostKey: hostKeyOrder(jump.trust?.type) },
         hostVerifier: (key) => {
-          const fingerprint = `SHA256:${createHash("sha256").update(key).digest("base64").replace(/=+$/, "")}`;
+          const fingerprint = `SHA256:${createHash2("sha256").update(key).digest("base64").replace(/=+$/, "")}`;
           if (jump?.trust?.fingerprint === fingerprint)
             return true;
           isJumpMismatch = true;
@@ -26099,7 +26585,7 @@ function startAttempt(id) {
       return;
     }
     phase = "target";
-    const client = new import_ssh23.Client;
+    const client = new import_ssh24.Client;
     attachTarget(client);
   })().catch((error) => fail(...explain(error, server)));
 }
@@ -26235,15 +26721,15 @@ function explain(error, { host, port, user, auth }) {
 }
 
 // src/service/files.ts
-import { createHash as createHash2, randomBytes } from "node:crypto";
+import { createHash as createHash3, randomBytes as randomBytes2 } from "node:crypto";
 import { posix } from "node:path";
 var DEADLINE = 15000;
 var MAX_ENTRIES = 5000;
 var MAX_FILE = 1048576;
 var WRITE_CHUNK = 32768;
 var MAX_STATS = 64;
-var hashOf = (bytes) => createHash2("sha256").update(bytes).digest("hex");
-var partName = () => `.remote-ssh-${randomBytes(8).toString("hex")}`;
+var hashOf = (bytes) => createHash3("sha256").update(bytes).digest("hex");
+var partName = () => `.remote-ssh-${randomBytes2(8).toString("hex")}`;
 var names = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 async function listFolder(request) {
   const server = findServer(request.id);
@@ -26572,27 +27058,27 @@ function explain2(error, { user, host }, { verb, noun, path }) {
 }
 
 // src/service/local.ts
-import { mkdir, readdir as readdir2, rm, stat, writeFile as writeFile2 } from "node:fs/promises";
-import { homedir as homedir2 } from "node:os";
-import { join as join4 } from "node:path";
+import { mkdir, readdir as readdir2, rm, stat as stat2, writeFile as writeFile2 } from "node:fs/promises";
+import { homedir as homedir3 } from "node:os";
+import { join as join5 } from "node:path";
 var MAX_LOG = 32 * 1024 * 1024;
 var names2 = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
-var isFolder = (path) => stat(path).then((stats) => stats.isDirectory(), () => false);
+var isFolder = (path) => stat2(path).then((stats) => stats.isDirectory(), () => false);
 function inTime(folder, work, limit = 4000) {
   const late = new Promise((_resolve, reject) => setTimeout(reject, limit, new ServiceError("TIMEOUT", `${folder} on this computer does not answer.`)).unref());
   return Promise.race([work, late]);
 }
 async function downloadsFolder() {
-  const home = homedir2();
+  const home = homedir3();
   const chosen = await runCommand("xdg-user-dir", ["DOWNLOAD"], { timeout: 3000 }).then((output) => output.trim(), () => "");
   if (chosen && chosen !== home && await answersAsFolder(chosen))
     return chosen;
-  const usual = join4(home, "Downloads");
+  const usual = join5(home, "Downloads");
   return await answersAsFolder(usual) ? usual : home;
 }
 var answersAsFolder = (path) => inTime(path, isFolder(path), 2000).catch(() => false);
 async function addFolder({ folder, name }) {
-  await inTime(folder, mkdir(join4(folder, name)).catch((error) => {
+  await inTime(folder, mkdir(join5(folder, name)).catch((error) => {
     if (error.code === "EEXIST")
       throw new ServiceError("EXISTS", `${name} already exists here. Choose another name.`);
     if (error.code === "ENOENT")
@@ -26615,10 +27101,10 @@ async function saveTerminalLog(server, bytes) {
   const codeOf = (error) => error instanceof Error && "code" in error ? error.code : undefined;
   for (let attempt = 0;attempt < 100; attempt += 1) {
     const name = attempt === 0 ? `${base}.log` : `${base}-${attempt + 1}.log`;
-    const path = join4(folder, name);
+    const path = join5(folder, name);
     try {
       await inTime(path, writeFile2(path, bytes, { flag: "wx", mode: 384 }));
-      return { folder: folder === homedir2() ? "~" : shortenHome(folder), name };
+      return { folder: folder === homedir3() ? "~" : shortenHome(folder), name };
     } catch (error) {
       const code = codeOf(error);
       if (code === "EEXIST")
@@ -26643,17 +27129,17 @@ async function listLocal(asked) {
     throw new ServiceError("FAILED", error.code === "EACCES" ? `You are not allowed to open ${folder}.` : `There is no folder at ${folder}.`);
   }));
   const folders = await Promise.all(entries.filter((entry) => !entry.name.startsWith(".")).map(async (entry) => {
-    const path = join4(folder, entry.name);
+    const path = join5(folder, entry.name);
     const isShown = entry.isDirectory() || entry.isSymbolicLink() && await answersAsFolder(path);
     return isShown ? entry.name : null;
   }));
-  return { folder, folders: folders.filter((name) => name !== null).toSorted(names2.compare), downloads, home: homedir2() };
+  return { folder, folders: folders.filter((name) => name !== null).toSorted(names2.compare), downloads, home: homedir3() };
 }
 
 // src/service/probe.ts
-var import_ssh24 = __toESM(require_lib2(), 1);
-import { createHash as createHash3 } from "node:crypto";
-import { readFile as readFile3 } from "node:fs/promises";
+var import_ssh25 = __toESM(require_lib2(), 1);
+import { createHash as createHash4 } from "node:crypto";
+import { readFile as readFile4 } from "node:fs/promises";
 var CONNECT_TIMEOUT = 8000;
 var SECRET_TIMEOUT = 3000;
 var IDLE_TIMEOUT = 10 * 60000;
@@ -26661,7 +27147,7 @@ var probes = new Map;
 var runs = new Map;
 var runStates = new Map;
 var probeLookups = new Map;
-var hash = (...parts) => createHash3("sha256").update(parts.join("\x00")).digest("hex");
+var hash = (...parts) => createHash4("sha256").update(parts.join("\x00")).digest("hex");
 function touch(probe) {
   if (probe.timer)
     clearTimeout(probe.timer);
@@ -26721,16 +27207,16 @@ function missingSecret(auth) {
   const message = auth === "password" ? "Type the password to test." : "Type the passphrase to test.";
   return new ServiceError("BAD_FIELD", message, { secret: message });
 }
-async function secretValue(request, saved) {
+async function secretValue(request, target, saved) {
   if (request.secret.kind === "typed")
     return request.secret.value;
   if (request.secret.kind === "none")
     return;
-  if (!saved || !saved.hasSecret || !isSameTarget(saved, request))
-    throw missingSecret(request.auth);
+  if (!saved || !saved.hasSecret || !isSameTarget(saved, target))
+    throw missingSecret(target.auth);
   const value = await readSecret(saved.id, SECRET_TIMEOUT);
   if (!value)
-    throw missingSecret(request.auth);
+    throw missingSecret(target.auth);
   return value;
 }
 function trustFromProbe(id, host, port) {
@@ -26771,30 +27257,38 @@ function closeExistingProbe(id) {
 }
 async function startProbeRun(request, run, state) {
   const isCurrentRun = () => runs.get(request.probe) === run;
-  if (request.auth === "key" && !await readKey(request.keyPath)) {
-    throw new ServiceError("BAD_FIELD", "The key was not found.", { keyPath: "No private key here. Check the path or choose a key." });
+  let keyPath = request.keyPath;
+  if (request.auth === "key") {
+    const resolved = await resolveKey(keyPath);
+    if (!isCurrentRun())
+      throw new ServiceError("STALE", "This test was cancelled. Test again.");
+    if (!resolved.ok)
+      throw new ServiceError("BAD_FIELD", "The key was not found.", { keyPath: keyProblemMessage(resolved.problem) });
+    keyPath = resolved.key.path;
   }
   const saved = readServers().find((server) => server.id === request.id);
-  const target = { host: request.host, port: request.port, user: request.user, auth: request.auth, keyPath: request.keyPath, jumpId: request.jumpId };
+  const target = { host: request.host, port: request.port, user: request.user, auth: request.auth, keyPath, jumpId: request.jumpId };
   let targetCredentials;
   let targetCredentialKey;
   if (request.auth === "password") {
-    const password = await secretValue(request, saved);
+    const password = await secretValue(request, target, saved);
     if (!password)
       throw missingSecret("password");
     targetCredentials = { auth: "password", password };
     targetCredentialKey = hash("password", password);
   } else if (request.auth === "key") {
-    const content = await readFile3(expandHome(request.keyPath)).catch(() => null);
+    const content = await readFile4(expandHome(target.keyPath)).catch(() => null);
     if (!content)
-      throw new ServiceError("BAD_FIELD", "The key was not found.", { keyPath: "No private key here. Check the path or choose a key." });
+      throw new ServiceError("BAD_FIELD", "The key was not found.", { keyPath: keyProblemMessage("missing") });
     const isEncrypted = needsPassphrase(content);
-    const passphrase = isEncrypted ? await secretValue(request, saved) : undefined;
+    const passphrase = isEncrypted ? await secretValue(request, target, saved) : undefined;
     if (isEncrypted && !passphrase)
       throw missingSecret("key");
-    const parsed = import_ssh24.utils.parseKey(content, passphrase);
+    const parsed = await parsePrivateKey(content, passphrase);
+    if (!isCurrentRun())
+      throw new ServiceError("STALE", "This test was cancelled. Test again.");
     if (parsed instanceof Error || !parsed.isPrivateKey()) {
-      const message = parsed instanceof Error && isEncrypted ? `The passphrase did not open ${request.keyPath}.` : `${request.keyPath} cannot be used. Choose a private key in Edit server.`;
+      const message = parsed instanceof Error && isEncrypted ? `The passphrase did not open ${target.keyPath}.` : `${target.keyPath} cannot be used. Choose a private key in Edit server.`;
       return { status: "failed", title: "Could not read the key", message };
     }
     targetCredentials = { auth: "key", key: parsed };
@@ -26901,7 +27395,7 @@ async function startProbeRun(request, run, state) {
         }
         jumpAuth = { auth: "password", password };
       } else if (found.auth === "key") {
-        const content = await readFile3(expandHome(found.keyPath)).catch(() => null);
+        const content = await readFile4(expandHome(found.keyPath)).catch(() => null);
         if (!isCurrentRun()) {
           closeTargetAgent();
           throw new ServiceError("STALE", "This test was cancelled. Test again.");
@@ -26918,7 +27412,11 @@ async function startProbeRun(request, run, state) {
             closeExistingProbe(request.probe);
             return { status: "jump-secret", kind: "passphrase", isWrong: false, identity };
           }
-          const key = import_ssh24.utils.parseKey(content, passphrase);
+          const key = await parsePrivateKey(content, passphrase);
+          if (!isCurrentRun()) {
+            closeTargetAgent();
+            throw new ServiceError("STALE", "This test was cancelled. Test again.");
+          }
           if (key instanceof Error || !key.isPrivateKey()) {
             closeTargetAgent();
             closeExistingProbe(request.probe);
@@ -26926,7 +27424,11 @@ async function startProbeRun(request, run, state) {
           }
           jumpAuth = { auth: "key", key };
         } else {
-          const key = import_ssh24.utils.parseKey(content);
+          const key = await parsePrivateKey(content);
+          if (!isCurrentRun()) {
+            closeTargetAgent();
+            throw new ServiceError("STALE", "This test was cancelled. Test again.");
+          }
           if (key instanceof Error || !key.isPrivateKey()) {
             closeTargetAgent();
             closeExistingProbe(request.probe);
@@ -27052,7 +27554,7 @@ function connectProbe(probe, target, trusted, credentials, jumpPlan) {
     }, CONNECT_TIMEOUT);
     const attachTarget = (channel) => {
       phase = "target";
-      const client = new import_ssh24.Client;
+      const client = new import_ssh25.Client;
       probe.client = client;
       client.on("error", (error) => {
         if (answered) {
@@ -27093,7 +27595,7 @@ function connectProbe(probe, target, trusted, credentials, jumpPlan) {
         keepaliveCountMax: 3,
         algorithms: { serverHostKey: hostKeyOrder(trusted?.type) },
         hostVerifier: (key) => {
-          const fingerprint = `SHA256:${createHash3("sha256").update(key).digest("base64").replace(/=+$/, "")}`;
+          const fingerprint = `SHA256:${createHash4("sha256").update(key).digest("base64").replace(/=+$/, "")}`;
           if (trusted?.fingerprint === fingerprint)
             return true;
           const type = key.subarray(4, 4 + key.readUInt32BE(0)).toString("latin1");
@@ -27105,7 +27607,7 @@ function connectProbe(probe, target, trusted, credentials, jumpPlan) {
     };
     if (jumpPlan) {
       const { jump, identity, auth } = jumpPlan;
-      const jumpClient = new import_ssh24.Client;
+      const jumpClient = new import_ssh25.Client;
       probe.jumpClient = jumpClient;
       let isMismatch = false;
       const jumpOnRefused = (reason) => {
@@ -27184,7 +27686,7 @@ function connectProbe(probe, target, trusted, credentials, jumpPlan) {
         keepaliveCountMax: 3,
         algorithms: { serverHostKey: hostKeyOrder(jump.trust?.type) },
         hostVerifier: (key) => {
-          const fingerprint = `SHA256:${createHash3("sha256").update(key).digest("base64").replace(/=+$/, "")}`;
+          const fingerprint = `SHA256:${createHash4("sha256").update(key).digest("base64").replace(/=+$/, "")}`;
           if (jump.trust?.fingerprint === fingerprint)
             return true;
           isMismatch = true;
@@ -27225,10 +27727,10 @@ function projectOf(directory) {
 }
 
 // src/service/transfers.ts
-import { randomBytes as randomBytes2 } from "node:crypto";
+import { randomBytes as randomBytes3 } from "node:crypto";
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { appendFile, link, lstat, open as open2, rename as rename2, rm as rm2, stat as stat2 } from "node:fs/promises";
-import { join as join5, posix as posix3 } from "node:path";
+import { appendFile, link, lstat, open as open2, rename as rename2, rm as rm2, stat as stat3 } from "node:fs/promises";
+import { join as join6, posix as posix3 } from "node:path";
 
 // src/service/delete.ts
 import { posix as posix2 } from "node:path";
@@ -27313,13 +27815,13 @@ var REQUESTS2 = 64;
 var CHUNK = 32768;
 var NO_LINKS = ["EPERM", "ENOTSUP", "EOPNOTSUPP"];
 var job = null;
-var uploads = join5(dataFolder, "uploads");
-var stagedPath = ({ transfer }, index) => join5(uploads, `${transfer.id}-${index}`);
+var uploads = join6(dataFolder, "uploads");
+var stagedPath = ({ transfer }, index) => join6(uploads, `${transfer.id}-${index}`);
 mkdirSync(uploads, { recursive: true, mode: 448 });
 for (const name of readdirSync(uploads))
-  rmSync(join5(uploads, name), { recursive: true, force: true });
+  rmSync(join6(uploads, name), { recursive: true, force: true });
 var codeOf2 = (error) => error instanceof Error && "code" in error ? error.code : undefined;
-var newTransfer = (server) => ({ id: randomBytes2(8).toString("hex"), serverId: server.id, serverName: server.name, done: 0, index: 0, status: "running", message: "" });
+var newTransfer = (server) => ({ id: randomBytes3(8).toString("hex"), serverId: server.id, serverName: server.name, done: 0, index: 0, status: "running", message: "" });
 var isStaged = ({ staged, size }) => staged === size;
 var versionOf = ({ size, mtime }) => `${size} ${Number(mtime)}`;
 function refuse(current, reason) {
@@ -27511,7 +28013,7 @@ async function startDownload({ id, path, folder, isReplacing }) {
     throw new ServiceError("FAILED", `${path} is not a regular file, so it cannot be downloaded.`);
   if (!await inTime(folder, isFolder(folder)))
     throw new ServiceError("FAILED", `There is no folder at ${folder}.`);
-  const local = join5(folder, name);
+  const local = join6(folder, name);
   const existing = await lstat(local).catch(() => null);
   if (existing && await isFolder(local))
     throw new ServiceError("FAILED", `${name} is a folder in ${shortenHome(folder)}, and a folder is not replaced.`);
@@ -27685,9 +28187,9 @@ async function removePart(serverId, part, old, closed) {
 }
 async function fetchFile(download, running) {
   const { transfer, folder, replaced } = download;
-  const target = join5(folder, transfer.name);
-  const part = join5(folder, partName());
-  const old = replaced === null ? null : await stat2(target).catch(() => null);
+  const target = join6(folder, transfer.name);
+  const part = join6(folder, partName());
+  const old = replaced === null ? null : await stat3(target).catch(() => null);
   const file = await open2(part, "wx", download.mode);
   try {
     if (old)
@@ -27812,15 +28314,20 @@ async function lockedChange(work) {
   }
 }
 var saveServer = (request) => lockedChange(async () => {
-  const { directory, secret, probe, ...fields } = request;
-  const { id } = fields;
+  const { directory, secret, probe, ...rest } = request;
+  const { id } = rest;
   const servers = readServers();
-  const problem = jumpProblem(servers, id, fields.jumpId);
+  const problem = jumpProblem(servers, id, rest.jumpId);
   if (problem)
     throw new ServiceError("BAD_FIELD", "The jump host cannot be used.", { jumpId: problem });
-  if (fields.auth === "key" && !await readKey(fields.keyPath)) {
-    throw new ServiceError("BAD_FIELD", "The key was not found.", { keyPath: "No private key here. Check the path or choose a key." });
+  let keyPath = rest.keyPath;
+  if (rest.auth === "key") {
+    const resolved = await resolveKey(keyPath);
+    if (!resolved.ok)
+      throw new ServiceError("BAD_FIELD", "The key was not found.", { keyPath: keyProblemMessage(resolved.problem) });
+    keyPath = resolved.key.path;
   }
+  const fields = { ...rest, keyPath };
   const project = directory && await projectOf(directory);
   const old = servers.find((server) => server.id === id);
   const hasMoved = old !== undefined && (old.host !== fields.host || old.port !== fields.port);

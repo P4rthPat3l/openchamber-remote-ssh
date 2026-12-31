@@ -1,9 +1,8 @@
 import { existsSync, globSync } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { utils } from 'ssh2';
-import type { KnownHost, KnownKey } from '../contract.ts';
+import type { KnownHost } from '../contract.ts';
 import { runCommand } from './command.ts';
 
 const folder = join(homedir(), '.ssh');
@@ -11,11 +10,6 @@ const config = join(folder, 'config');
 
 export const expandHome = (path: string) => path.replace(/^~(?=\/)/, homedir());
 export const shortenHome = (path: string) => (path.startsWith(`${homedir()}/`) ? `~${path.slice(homedir().length)}` : path);
-
-export const needsPassphrase = (key: Buffer) => {
-  const parsed = utils.parseKey(key);
-  return parsed instanceof Error && parsed.message.includes('no passphrase given');
-};
 
 /** The names of the hosts in a config file and in the files it includes. Patterns are not hosts. */
 async function readNames(file: string, seen: Set<string>): Promise<string[]> {
@@ -50,17 +44,4 @@ export async function readHosts(): Promise<KnownHost[]> {
   const names = new Set(await readNames(config, new Set()));
   const hosts = await Promise.all([...names].map(readHost));
   return hosts.filter((host) => host !== null);
-}
-
-/** What the form needs to know about a key. Its content stays here. */
-export async function readKey(path: string): Promise<KnownKey | null> {
-  const content = await readFile(expandHome(path)).catch(() => null);
-  if (!content?.subarray(0, 100).includes('PRIVATE KEY')) return null;
-  return { path, isEncrypted: needsPassphrase(content) };
-}
-
-export async function readKeys(): Promise<KnownKey[]> {
-  const names = await readdir(folder).catch(() => []);
-  const keys = await Promise.all(names.toSorted().map((name) => readKey(`~/.ssh/${name}`)));
-  return keys.filter((key) => key !== null);
 }
