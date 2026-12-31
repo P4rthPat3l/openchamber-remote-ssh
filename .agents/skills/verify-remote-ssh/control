@@ -1,0 +1,610 @@
+#!/usr/bin/env bun
+// Verification harness control for Remote SSH for OpenChamber.
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { connect as connectSocket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+
+const REPO = resolve(import.meta.dir, '../../..');
+const BASE_DIR = '/tmp/opencode/remote-ssh-verify';
+const STATE_FILE = join(BASE_DIR, 'state.json');
+const RUN_DIR = join(BASE_DIR, 'run');
+const WORK_DIR = join(BASE_DIR, 'work');
+const ARTIFACTS_DIR = join(BASE_DIR, 'artifacts');
+const HARNESS_PORT = 4189;
+const URL_ROOT = `http://127.0.0.1:${HARNESS_PORT}`;
+const BUILD_INPUTS = ['src', 'scripts/build.ts', 'package.json', 'panel/index.html', 'panel/style.css', 'tests/harness', 'tests/service/harness.ts', 'tests/fake-keyring/secret-tool', 'tests/sshd/Dockerfile'];
+const BUILD_OUTPUTS = ['panel/main.js', 'panel/xterm.css', 'service/main.js'];
+
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const fail = (message) => {
+  console.error(`Error: ${message}`);
+  process.exit(1);
+};
+
+function ensureBase() {
+  for (const dir of [BASE_DIR, RUN_DIR, WORK_DIR, ARTIFACTS_DIR]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+}
+
+function readState() {
+  if (!existsSync(STATE_FILE)) return null;
+  try {
+    return JSON.parse(readFileSync(STATE_FILE, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function writeState(state) {
+  writeFileSync(STATE_FILE, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(STATE_FILE, 0o600);
+}
+
+function isAlive(pid, needle) {
+  if (!Number.isFinite(pid)) return false;
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  try {
+    const command = readFileSync(`/proc/${pid}/cmdline`, 'utf8').replaceAll('\0', ' ');
+    return command.includes(needle);
+  } catch {
+    return true;
+  }
+}
+
+function isPortOpen(port) {
+  return new Promise((resolvePort) => {
+    const socket = connectSocket({ host: '127.0.0.1', port });
+    const finish = (value) => {
+      socket.destroy();
+      resolvePort(value);
+    };
+    socket.setTimeout(500);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+  });
+}
+
+async function freePort() {
+  return await new Promise((resolvePort, reject) => {
+    import('node:net').then(({ createServer }) => {
+      const server = createServer();
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => {
+        const address = server.address();
+        const port = typeof address === 'object' && address ? address.port : 0;
+        server.close(() => resolvePort(port));
+      });
+    }, reject);
+  });
+}
+
+function listTempDirs() {
+  try {
+    return readdirSync(tmpdir())
+      .filter((name) => name.startsWith('remote-ssh-'))
+      .map((name) => join(tmpdir(), name))
+      .filter((path) => {
+        try {
+          return statSync(path).isDirectory();
+        } catch {
+          return false;
+        }
+      });
+  } catch {
+    return [];
+  }
+}
+
+function listContainers() {
+  const result = spawnSync('docker', ['ps', '-q'], { encoding: 'utf8' });
+  if (result.status !== 0) return [];
+  return result.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+}
+
+function logTail(path, lines = 30) {
+  try {
+    const text = readFileSync(path, 'utf8').trimEnd();
+    return text.split(/\r?\n/).slice(-lines).join('\n') || '(log is empty)';
+  } catch {
+    return '(no log file)';
+  }
+}
+
+function killPid(pid, signal) {
+  if (!Number.isFinite(pid)) return;
+  try {
+    process.kill(pid, signal);
+  } catch {}
+}
+
+async function waitForExit(pid, needle, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isAlive(pid, needle)) return true;
+    await sleep(100);
+  }
+  return !isAlive(pid, needle);
+}
+
+function cleanupFallback(state) {
+  for (const folder of state.tempDirs ?? []) {
+    const resolved = resolve(folder);
+    const parent = resolve(tmpdir()) + sep;
+    if (resolved.startsWith(parent) && basename(resolved).startsWith('remote-ssh-')) {
+      rmSync(resolved, { recursive: true, force: true });
+    }
+  }
+  for (const id of state.containers ?? []) {
+    if (/^[0-9a-f]{6,}$/i.test(id)) spawnSync('docker', ['rm', '-f', id], { encoding: 'utf8' });
+  }
+}
+
+async function stopStarted(harnessPid, browserPid, createdTemp, createdContainers) {
+  if (browserPid) {
+    killPid(browserPid, 'SIGTERM');
+    if (!(await waitForExit(browserPid, 'browser-host.js', 5000))) killPid(browserPid, 'SIGKILL');
+  }
+  if (harnessPid) {
+    killPid(harnessPid, 'SIGTERM');
+    if (!(await waitForExit(harnessPid, 'harness/server.ts', 15000))) killPid(harnessPid, 'SIGKILL');
+  }
+  cleanupFallback({ tempDirs: createdTemp, containers: createdContainers });
+}
+
+function walk(path, out = []) {
+  let stats;
+  try {
+    stats = statSync(path);
+  } catch {
+    return out;
+  }
+  if (stats.isDirectory()) {
+    for (const entry of readdirSync(path)) walk(join(path, entry), out);
+  } else if (stats.isFile()) {
+    out.push(path);
+  }
+  return out;
+}
+
+function inputFiles() {
+  return BUILD_INPUTS.flatMap((entry) => walk(join(REPO, entry))).filter((path) => !path.endsWith('.sqlite'));
+}
+
+function fileHash(path) {
+  return createHash('sha256').update(readFileSync(path)).digest('hex');
+}
+
+function buildRecord(builtAt) {
+  const outputs = Object.fromEntries(BUILD_OUTPUTS.map((relative) => [relative, fileHash(join(REPO, relative))]));
+  const buildId = createHash('sha256')
+    .update(BUILD_OUTPUTS.map((relative) => outputs[relative]).join(''))
+    .digest('hex')
+    .slice(0, 12);
+  const git = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: REPO, encoding: 'utf8' });
+  return { builtAt, buildId, outputs, gitHead: git.status === 0 ? git.stdout.trim() : null };
+}
+
+function infoObject(state) {
+  return {
+    url: state.url,
+    port: state.metadata.port,
+    keyPath: state.metadata.keyPath,
+    lockedKeyPath: state.metadata.lockedKeyPath,
+    serviceHome: state.metadata.home,
+    dataDir: dirname(state.metadata.home),
+    evidenceDir: ARTIFACTS_DIR,
+    workDir: WORK_DIR,
+    harnessPid: state.harnessPid,
+    browserPid: state.browserPid,
+    controlPort: state.controlPort,
+    buildId: state.build.buildId,
+    gitHead: state.build.gitHead,
+  };
+}
+
+async function start() {
+  ensureBase();
+  const existing = readState();
+  if (existing) {
+    if (isAlive(existing.harnessPid, 'harness/server.ts') || isAlive(existing.browserPid, 'browser-host.js')) {
+      fail(`a verification instance is already running (harness pid ${existing.harnessPid}). Run doctor, or stop it first.`);
+    }
+    cleanupFallback(existing);
+    rmSync(STATE_FILE, { force: true });
+    rmSync(RUN_DIR, { recursive: true, force: true });
+    rmSync(WORK_DIR, { recursive: true, force: true });
+  }
+  mkdirSync(RUN_DIR, { recursive: true, mode: 0o700 });
+  mkdirSync(WORK_DIR, { recursive: true, mode: 0o700 });
+  mkdirSync(ARTIFACTS_DIR, { recursive: true, mode: 0o700 });
+
+  if (await isPortOpen(HARNESS_PORT)) {
+    fail(`port ${HARNESS_PORT} is already in use. Stop the other process (or existing Playwright run) first; one verification instance runs per repo.`);
+  }
+
+  console.log('Building panel and service...');
+  const build = spawnSync(process.execPath, ['run', 'build'], { cwd: REPO, encoding: 'utf8' });
+  if (build.status !== 0) {
+    process.stderr.write(`${build.stdout ?? ''}${build.stderr ?? ''}`);
+    fail('bun run build failed.');
+  }
+  const buildInfo = buildRecord(Date.now());
+
+  const tempBefore = new Set(listTempDirs());
+  const containersBefore = new Set(listContainers());
+  const harnessLog = join(RUN_DIR, 'harness.log');
+  const harnessFd = openSync(harnessLog, 'w', 0o600);
+  const harness = spawn(process.execPath, ['tests/harness/server.ts'], {
+    cwd: REPO,
+    env: process.env,
+    detached: true,
+    stdio: ['ignore', harnessFd, harnessFd],
+  });
+  closeSync(harnessFd);
+  harness.unref();
+  if (!harness.pid) fail('could not start the verification harness.');
+
+  let metadata = null;
+  const readyDeadline = Date.now() + 180_000;
+  let harnessMissingSince = 0;
+  while (Date.now() < readyDeadline) {
+    if (!isAlive(harness.pid, 'harness/server.ts')) {
+      if (!harnessMissingSince) harnessMissingSince = Date.now();
+      if (Date.now() - harnessMissingSince > 1000) break;
+    } else {
+      harnessMissingSince = 0;
+    }
+    try {
+      const response = await fetch(`${URL_ROOT}/sshd`, { signal: AbortSignal.timeout(1000) });
+      if (response.ok) {
+        metadata = await response.json();
+        break;
+      }
+    } catch {}
+    await sleep(200);
+  }
+  const tempCreated = listTempDirs().filter((folder) => !tempBefore.has(folder));
+  const containersCreated = listContainers().filter((id) => !containersBefore.has(id));
+  if (!metadata) {
+    await stopStarted(harness.pid, null, tempCreated, containersCreated);
+    console.error(logTail(harnessLog));
+    fail('the verification harness did not become ready at http://127.0.0.1:4189. See the log above.');
+  }
+
+  try {
+    const root = await fetch(`${URL_ROOT}/`, { signal: AbortSignal.timeout(3000) });
+    if (!root.ok || !(await root.text()).includes('/harness.js')) throw new Error('unexpected root page');
+  } catch (error) {
+    await stopStarted(harness.pid, null, tempCreated, containersCreated);
+    fail(`the harness answered /sshd but its panel page is not usable: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  const controlPort = await freePort();
+  const controlToken = randomBytes(24).toString('hex');
+  const browserLog = join(RUN_DIR, 'browser.log');
+  const browserFd = openSync(browserLog, 'w', 0o600);
+  const browser = spawn(process.execPath, [join(import.meta.dir, 'browser-host.js')], {
+    cwd: REPO,
+    env: { ...process.env, CONTROL_PORT: String(controlPort), CONTROL_TOKEN: controlToken, CONTROL_BASE_URL: URL_ROOT },
+    detached: true,
+    stdio: ['ignore', browserFd, browserFd],
+  });
+  closeSync(browserFd);
+  browser.unref();
+  if (!browser.pid) {
+    await stopStarted(harness.pid, null, tempCreated, containersCreated);
+    fail('could not start the verification browser host.');
+  }
+
+  let browserReady = false;
+  const browserDeadline = Date.now() + 30_000;
+  let browserMissingSince = 0;
+  while (Date.now() < browserDeadline) {
+    if (!isAlive(browser.pid, 'browser-host.js')) {
+      if (!browserMissingSince) browserMissingSince = Date.now();
+      if (Date.now() - browserMissingSince > 1000) break;
+    } else {
+      browserMissingSince = 0;
+    }
+    try {
+      const response = await fetch(`http://127.0.0.1:${controlPort}/health`, { signal: AbortSignal.timeout(1000) });
+      if (response.ok) {
+        browserReady = true;
+        break;
+      }
+    } catch {}
+    await sleep(100);
+  }
+  if (!browserReady) {
+    await stopStarted(harness.pid, browser.pid, tempCreated, containersCreated);
+    console.error(logTail(browserLog));
+    fail('the verification browser host did not become ready. See the log above.');
+  }
+
+  try {
+    const opened = await fetch(`http://127.0.0.1:${controlPort}/cmd`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-control-token': controlToken },
+      body: JSON.stringify({ op: 'goto', args: ['/'] }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const answer = await opened.json();
+    if (!opened.ok || !answer.ok) throw new Error(answer.error ?? `HTTP ${opened.status}`);
+  } catch (error) {
+    await stopStarted(harness.pid, browser.pid, tempCreated, containersCreated);
+    console.error(logTail(browserLog));
+    fail(`the verification browser could not open the panel: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  const state = {
+    version: 1,
+    repo: REPO,
+    startedAt: Date.now(),
+    url: URL_ROOT,
+    harnessPid: harness.pid,
+    browserPid: browser.pid,
+    controlPort,
+    controlToken,
+    metadata,
+    tempDirs: tempCreated,
+    containers: containersCreated,
+    build: buildInfo,
+    logs: { harness: harnessLog, browser: browserLog },
+  };
+  writeState(state);
+  console.log(`Started verification instance at ${URL_ROOT}`);
+  console.log(`SSH fixture: 127.0.0.1:${metadata.port}, key ${metadata.keyPath}`);
+  console.log(`Service home: ${metadata.home}`);
+  console.log(`Evidence dir: ${ARTIFACTS_DIR}`);
+  console.log(`Run doctor: .agents/skills/verify-remote-ssh/control doctor`);
+}
+
+function portOwnerPids(port) {
+  const result = spawnSync('ss', ['-ltnp', `sport = :${port}`], { encoding: 'utf8' });
+  if (result.status !== 0) return { error: result.stderr.trim() || `ss exited ${result.status}`, pids: [] };
+  const pids = [...result.stdout.matchAll(/pid=(\d+)/g)].map((match) => Number(match[1]));
+  return { error: null, pids };
+}
+
+async function doctor() {
+  const state = readState();
+  if (!state) fail('no verification instance is running. Run .agents/skills/verify-remote-ssh/control start.');
+  const failures = [];
+  const lines = [];
+  const ok = (label, detail) => lines.push(`OK   ${label}: ${detail}`);
+
+  if (isAlive(state.harnessPid, 'harness/server.ts')) ok('harness process', `pid ${state.harnessPid}`);
+  else failures.push(`harness process ${state.harnessPid} is not running`);
+
+  if (isAlive(state.browserPid, 'browser-host.js')) ok('browser process', `pid ${state.browserPid}`);
+  else failures.push(`browser host ${state.browserPid} is not running`);
+
+  const owner = portOwnerPids(HARNESS_PORT);
+  if (owner.error) failures.push(`could not inspect port ${HARNESS_PORT}: ${owner.error}`);
+  else if (!owner.pids.includes(state.harnessPid)) failures.push(`port ${HARNESS_PORT} is not owned by harness pid ${state.harnessPid} (owners: ${owner.pids.join(', ') || 'none'})`);
+  else ok('port', `${HARNESS_PORT} owned by pid ${state.harnessPid}`);
+
+  try {
+    const response = await fetch(`${URL_ROOT}/`, { signal: AbortSignal.timeout(3000) });
+    const html = await response.text();
+    if (!response.ok || !html.includes('/harness.js')) throw new Error(`status ${response.status}`);
+    ok('panel page', `HTTP ${response.status} at ${URL_ROOT}`);
+  } catch (error) {
+    failures.push(`panel page is not usable: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  try {
+    const response = await fetch(`${URL_ROOT}/sshd`, { signal: AbortSignal.timeout(3000) });
+    const metadata = await response.json();
+    if (metadata.keyPath !== state.metadata.keyPath || metadata.home !== state.metadata.home || metadata.port !== state.metadata.port) {
+      throw new Error('fixture metadata does not match this instance');
+    }
+    ok('SSH fixture', `127.0.0.1:${metadata.port}, isolated service home ${metadata.home}`);
+  } catch (error) {
+    failures.push(`SSH fixture check failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  try {
+    const response = await fetch(`${URL_ROOT}/service/state`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ directory: null }),
+      signal: AbortSignal.timeout(3000),
+    });
+    const answer = await response.json();
+    const body = JSON.parse(answer.body);
+    if (!response.ok || answer.status !== 200 || !Array.isArray(body.servers)) throw new Error(`unexpected service answer (HTTP ${answer.status})`);
+    ok('service', `state answered through the host proxy (${body.servers.length} saved servers)`);
+  } catch (error) {
+    failures.push(`local service is not answering: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  try {
+    const response = await fetch(`http://127.0.0.1:${state.controlPort}/health`, { signal: AbortSignal.timeout(3000) });
+    const health = await response.json();
+    if (!response.ok || !health.ok) throw new Error(`status ${response.status}`);
+    ok('browser control', `127.0.0.1:${state.controlPort}, active device ${health.device}`);
+  } catch (error) {
+    failures.push(`browser control host is not reachable: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  let buildOk = true;
+  for (const [relative, expected] of Object.entries(state.build.outputs)) {
+    const path = join(REPO, relative);
+    if (!existsSync(path)) {
+      failures.push(`built file ${relative} is missing`);
+      buildOk = false;
+    } else if (fileHash(path) !== expected) {
+      failures.push(`built file ${relative} changed since launch`);
+      buildOk = false;
+    }
+  }
+  const newestInput = inputFiles()
+    .map((path) => ({ path, mtime: statSync(path).mtimeMs }))
+    .sort((a, b) => b.mtime - a.mtime)[0];
+  if (newestInput && newestInput.mtime > state.build.builtAt) {
+    failures.push(`${newestInput.path.replace(`${REPO}/`, '')} changed after launch; stop and start again`);
+    buildOk = false;
+  }
+  const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: REPO, encoding: 'utf8' });
+  const currentHead = head.status === 0 ? head.stdout.trim() : null;
+  if (state.build.gitHead && currentHead !== state.build.gitHead) {
+    failures.push(`checkout HEAD changed since launch (${state.build.gitHead} -> ${currentHead}); restart`);
+    buildOk = false;
+  }
+  if (buildOk) ok('build', `${state.build.buildId} at ${state.build.gitHead ? state.build.gitHead.slice(0, 12) : 'unknown revision'}, matches source and was not changed since launch`);
+
+  if (failures.length > 0) {
+    for (const line of lines) console.log(line);
+    for (const failure of failures) console.error(`FAIL ${failure}`);
+    process.exit(1);
+  }
+  for (const line of lines) console.log(line);
+  console.log(`OK   evidence dir: ${ARTIFACTS_DIR}`);
+  console.log('Instance is healthy and safe to drive.');
+}
+
+async function stop() {
+  const state = readState();
+  if (!state) {
+    console.log('No verification instance is running.');
+    return;
+  }
+  if (isAlive(state.browserPid, 'browser-host.js')) {
+    killPid(state.browserPid, 'SIGTERM');
+    if (!(await waitForExit(state.browserPid, 'browser-host.js', 5000))) killPid(state.browserPid, 'SIGKILL');
+  }
+  if (isAlive(state.harnessPid, 'harness/server.ts')) {
+    killPid(state.harnessPid, 'SIGTERM');
+    if (!(await waitForExit(state.harnessPid, 'harness/server.ts', 15000))) killPid(state.harnessPid, 'SIGKILL');
+  }
+  await sleep(300);
+  cleanupFallback(state);
+  rmSync(STATE_FILE, { force: true });
+  rmSync(RUN_DIR, { recursive: true, force: true });
+  rmSync(WORK_DIR, { recursive: true, force: true });
+  console.log('Stopped verification instance.');
+  console.log(`Evidence preserved at ${ARTIFACTS_DIR}`);
+  if (await isPortOpen(HARNESS_PORT)) console.log(`Warning: port ${HARNESS_PORT} is still listening; inspect with ss -ltnp 'sport = :${HARNESS_PORT}'.`);
+}
+
+function info(field) {
+  const state = readState();
+  if (!state) fail('no verification instance is running. Run .agents/skills/verify-remote-ssh/control start.');
+  const data = infoObject(state);
+  if (!field) {
+    console.log(JSON.stringify(data, null, 2));
+    return;
+  }
+  if (!(field in data)) fail(`unknown info field "${field}". Available: ${Object.keys(data).join(', ')}`);
+  console.log(String(data[field] ?? ''));
+}
+
+async function browserCommand(args) {
+  const state = readState();
+  if (!state) fail('no verification instance is running. Run .agents/skills/verify-remote-ssh/control start.');
+  const [action, ...rest] = args;
+  if (!action) fail('browser needs a subcommand. Run control help for the list.');
+  if (action === 'screenshot' || action === 'aria') {
+    if (rest[0] && !isAbsolute(rest[0])) rest[0] = resolve(REPO, rest[0]);
+  }
+  let response;
+  try {
+    response = await fetch(`http://127.0.0.1:${state.controlPort}/cmd`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-control-token': state.controlToken },
+      body: JSON.stringify({ op: action, args: rest }),
+    });
+  } catch (error) {
+    fail(`could not reach the verification browser host (${error instanceof Error ? error.message : String(error)}). Run doctor, or restart.`);
+  }
+  const answer = await response.json().catch(() => null);
+  if (!response.ok || !answer?.ok) fail(answer?.error ?? `browser command failed with HTTP ${response.status}`);
+  const value = answer.result;
+  if (value === undefined || value === null) return;
+  if (typeof value === 'string') console.log(value);
+  else if (typeof value === 'boolean' || typeof value === 'number') console.log(String(value));
+  else console.log(JSON.stringify(value, null, 2));
+}
+
+function help() {
+  console.log(`Usage: .agents/skills/verify-remote-ssh/control <command> [args]
+
+Lifecycle:
+  start                 build panel/service, start isolated harness + browser
+  doctor                read-only health, build and process check
+  stop                  stop this instance, remove scratch, keep evidence
+  info [field]          show instance URLs, SSH fixture, paths (JSON without field)
+
+Browser (Playwright, one persistent desktop/phone session):
+  browser goto <path-or-url>         navigate, e.g. / or /framed or /?dir=...
+  browser reload
+  browser device desktop|phone
+  browser resize <width> <height>
+  browser click <selector>
+  browser rightclick <selector>
+  browser hover <selector>
+  browser dblclick <selector>
+  browser check|uncheck <selector>
+  browser fill <selector> <value>
+  browser select <selector> <value>
+  browser select-label <selector> <label>
+  browser set-files <selector> <path...>
+  browser press <selector> <key>
+  browser key <key>                  e.g. Enter, Escape, Control+s, Control+F
+  browser type <text>
+  browser wait-visible|wait-hidden <selector> [timeoutMs]
+  browser wait-text|wait-no-text <selector> <text> [timeoutMs]
+  browser wait-toast <text> [timeoutMs]  wait for a harness toast
+  browser toasts | clipboard         print harness toast or clipboard values
+  browser text <selector>            print innerText
+  browser value <selector>           print input value
+  browser attr <selector> <name>     print attribute
+  browser count <selector>           print matching count
+  browser eval <expression>          evaluate JS in the page and print JSON
+  browser screenshot <path> [--full] save PNG (relative paths resolve in repo root)
+  browser aria <path>                save ARIA snapshot of the page
+  browser url | title
+
+Selectors:
+  @testid                            data-testid, e.g. @servers-add-button
+  @testid <css descendant>           e.g. "@terminal .xterm-rows"
+  any Playwright CSS selector         e.g. '.file-row:has-text("notes.txt")'
+
+Artifacts: ${ARTIFACTS_DIR}
+`);
+}
+
+const [command, ...args] = process.argv.slice(2);
+switch (command) {
+  case 'start':
+    await start();
+    break;
+  case 'doctor':
+    await doctor();
+    break;
+  case 'stop':
+    await stop();
+    break;
+  case 'info':
+    info(args[0]);
+    break;
+  case 'browser':
+    await browserCommand(args);
+    break;
+  case 'help':
+  case '--help':
+  case '-h':
+  case undefined:
+    help();
+    break;
+  default:
+    fail(`unknown command "${command}". Run control help.`);
+}
