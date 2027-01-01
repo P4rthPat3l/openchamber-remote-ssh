@@ -1,4 +1,5 @@
-import { argon2, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual, type Argon2Algorithm, type Argon2Parameters } from 'node:crypto';
+import { argon2dAsync, argon2iAsync, argon2idAsync } from '@noble/hashes/argon2.js';
+import { createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { utils, type ParsedKey } from 'ssh2';
 
 const SUPPORTED = new Set(['ssh-rsa', 'ssh-dss', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521', 'ssh-ed25519']);
@@ -9,7 +10,8 @@ const MAX_PARALLELISM = 64;
 
 export const isPpk = (content: Buffer) => content.subarray(0, PPK_PREFIX.length).toString('latin1') === PPK_PREFIX;
 
-type Kdf = { algorithm: Argon2Algorithm; memory: number; passes: number; parallelism: number; salt: Buffer };
+type KdfAlgorithm = 'argon2d' | 'argon2i' | 'argon2id';
+type Kdf = { algorithm: KdfAlgorithm; memory: number; passes: number; parallelism: number; salt: Buffer };
 type PpkFile = {
   version: 2 | 3;
   algorithm: string;
@@ -96,7 +98,7 @@ function parseOuter(content: Buffer): PpkFile | null {
   let kdf: Kdf | null = null;
   if (version === 3 && encryption !== 'none') {
     const flavour = field('Key-Derivation');
-    const algorithms: Record<string, Argon2Algorithm> = { Argon2d: 'argon2d', Argon2i: 'argon2i', Argon2id: 'argon2id' };
+    const algorithms: Record<string, KdfAlgorithm> = { Argon2d: 'argon2d', Argon2i: 'argon2i', Argon2id: 'argon2id' };
     const argon2Algorithm = flavour === null ? undefined : algorithms[flavour];
     const memory = count('Argon2-Memory');
     const passes = count('Argon2-Passes');
@@ -143,33 +145,32 @@ export function readPpkInfo(content: Buffer): PpkInfo | null {
   return { version: ppk.version, algorithm: ppk.algorithm, isEncrypted: ppk.encryption !== 'none', publicBlob: ppk.publicBlob };
 }
 
-function deriveKeys(ppk: PpkFile, passphrase: string): Promise<{ key: Buffer | null; iv: Buffer | null; macKey: Buffer }> {
+async function deriveKeys(ppk: PpkFile, passphrase: string): Promise<{ key: Buffer | null; iv: Buffer | null; macKey: Buffer }> {
   if (ppk.encryption === 'none') {
     const macKey = ppk.version === 3 ? Buffer.alloc(0) : createHash('sha1').update('putty-private-key-file-mac-key').digest();
-    return Promise.resolve({ key: null, iv: null, macKey });
+    return { key: null, iv: null, macKey };
   }
   if (ppk.version === 2) {
     const bytes = Buffer.from(passphrase, 'utf8');
     const first = createHash('sha1').update(uint32(0)).update(bytes).digest();
     const second = createHash('sha1').update(uint32(1)).update(bytes).digest();
     const macKey = createHash('sha1').update('putty-private-key-file-mac-key').update(bytes).digest();
-    return Promise.resolve({ key: Buffer.concat([first, second]).subarray(0, 32), iv: Buffer.alloc(16), macKey });
+    return { key: Buffer.concat([first, second]).subarray(0, 32), iv: Buffer.alloc(16), macKey };
   }
-  if (!ppk.kdf) return Promise.resolve({ key: null, iv: null, macKey: Buffer.alloc(0) });
-  const parameters: Argon2Parameters = {
-    message: Buffer.from(passphrase, 'utf8'),
-    nonce: ppk.kdf.salt,
-    parallelism: ppk.kdf.parallelism,
-    tagLength: 80,
-    memory: ppk.kdf.memory,
-    passes: ppk.kdf.passes,
-  };
-  return new Promise((resolve, reject) => {
-    argon2(ppk.kdf?.algorithm ?? 'argon2id', parameters, (error, derived) => {
-      if (error) return reject(error);
-      resolve({ key: derived.subarray(0, 32), iv: derived.subarray(32, 48), macKey: derived.subarray(48, 80) });
-    });
+  if (!ppk.kdf) return { key: null, iv: null, macKey: Buffer.alloc(0) };
+  const derive = ppk.kdf.algorithm === 'argon2i' ? argon2iAsync : ppk.kdf.algorithm === 'argon2d' ? argon2dAsync : argon2idAsync;
+  // Electron's OpenSSL build has no Argon2, so node:crypto cannot derive PPK v3 keys there.
+  const derived = await derive(Buffer.from(passphrase, 'utf8'), ppk.kdf.salt, {
+    t: ppk.kdf.passes,
+    m: ppk.kdf.memory,
+    p: ppk.kdf.parallelism,
+    dkLen: 80,
   });
+  return {
+    key: Buffer.from(derived.subarray(0, 32)),
+    iv: Buffer.from(derived.subarray(32, 48)),
+    macKey: Buffer.from(derived.subarray(48, 80)),
+  };
 }
 
 function checkMac(ppk: PpkFile, privatePlain: Buffer, macKey: Buffer): boolean {
