@@ -7,10 +7,27 @@ test('overview shows live server details, refreshes, and leaves the terminal wor
   await expect(page.getByTestId('overview')).toBeVisible();
   await expect(page.getByTestId('overview-os')).toContainText('Linux');
   await expect(page.getByTestId('overview-uptime')).not.toContainText('Not reported');
-  await expect(page.getByTestId('overview-load')).toContainText(/\d+\.\d\d \d+\.\d\d \d+\.\d\d/);
-  await expect(page.getByTestId('overview-memory')).toContainText(' of ');
+  const load = page.getByTestId('overview-load');
+  await expect(load).toContainText('1 min');
+  await expect(load).toContainText('5 min');
+  await expect(load).toContainText('15 min');
+  await expect(load.getByText(/^\d+\.\d\d$/)).toHaveCount(3);
+  await expect(load).toContainText(/CPU cores?/);
+  await expect(load).toContainText('not a percentage');
+  const memory = page.getByTestId('overview-memory');
+  await expect(memory).toContainText('RAM');
+  await expect(memory).toContainText('% used');
+  await expect(memory).toContainText(' of ');
+  await expect(memory).toContainText('available for programs');
   await expect(page.getByTestId('overview-ports')).toContainText(String(port));
-  await expect(page.getByTestId('overview-disks')).toContainText('/');
+  await expect(page.getByTestId('overview-ports')).toContainText('open');
+  const disks = page.getByTestId('overview-disks');
+  await expect(disks).toContainText('/');
+  await expect(disks).toContainText('total');
+  await expect(disks).toContainText('Mounted filesystems');
+  await expect(disks).toContainText('% used');
+  await expect(disks).toContainText(' of ');
+  await expect(disks).toContainText('Unmounted disks and swap are not included');
   await expect(page.getByTestId('overview-users')).toBeVisible();
 
   const refreshed = page.waitForRequest('**/service/overview');
@@ -39,6 +56,7 @@ test('overview shows Not reported for fields the server could not provide', asyn
           os: null,
           uptimeSeconds: null,
           loadAverage: null,
+          cpuCount: null,
           memory: null,
           disks: [],
           listeningPorts: null,
@@ -51,6 +69,9 @@ test('overview shows Not reported for fields the server could not provide', asyn
   await tab(page, 'overview').click();
   await expect(page.getByTestId('overview')).toBeVisible();
   await expect(page.getByTestId('overview-uptime')).toContainText('Not reported');
+  await expect(page.getByTestId('overview-load')).toContainText('Not reported');
+  await expect(page.getByTestId('overview-memory')).toContainText('Not reported');
+  await expect(page.getByTestId('overview-disks')).toContainText('Not reported');
   await expect(page.getByTestId('overview-ports')).toContainText('Not reported');
   await expect(page.getByTestId('overview-users')).toContainText('Not reported');
   await expect(page.getByTestId('overview-ports')).not.toContainText('None reported');

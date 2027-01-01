@@ -24,7 +24,7 @@ An OpenChamber extension that adds an SSH terminal and file browser to the right
 | Servers | Add, edit, group and remove saved servers. Sign in with a key file (OpenSSH, PEM, PuTTY `.ppk`, or a `.pub` path that finds its private key), a password, or a key held in your SSH agent. Keys in `~/.ssh` are listed, and the folder button beside Private key browses files on the computer that runs OpenChamber. Connect through another saved server as a jump host. Hosts from `~/.ssh/config` are suggested while you type. A server can be shown in one project or in All projects. |
 | Connection test | Test the host, sign-in and key from the form, and pick a remote folder, before saving. A new host asks you to trust its fingerprint before any password is sent. |
 | Terminal | Open a full interactive shell in the server's folder. It keeps running when you leave the panel or reload the window. Ctrl+F searches the scrollback. Zoom, clear or save the scrollback. Lost connections retry automatically, and the open server, tab and folder come back after a restart. |
-| Overview | See Linux uptime, load average, memory, disk use, listening TCP ports and logged-in users on the same connection. |
+| Overview | See server uptime, load average with the CPU core count, RAM use and available memory, disk total with a per-filesystem breakdown, listening TCP ports and logged-in terminal sessions on the same connection. Each card explains its numbers. |
 | Files | Browse folders, filter by name, edit and save text files, rename, create files and folders, and delete. Bookmark folders and files, and open recent folders from the folder bar. Hidden files are listed, folders first. |
 | Transfers | Upload files by button or drag and drop. Download asks where to save, starting in Downloads or the last folder used. |
 
@@ -65,7 +65,7 @@ Mistakes are checked when you press Save and shown under each field.
 - The star above the terminal bookmarks the folder the shell is in (bash and fish report it automatically). The bookmark button opens Bookmarks; choosing one clears a half-typed command and runs `cd` to that folder. Add bookmark by path… adds a folder manually. Folder bookmarks are shared with Files; file bookmarks stay in Files.
 - Save scrollback writes the output to a new `.log` file in Downloads, or the home folder if Downloads is missing. The name includes the server and the time. An existing file is never replaced.
 - Clear scrollback clears the scrollback and screen, leaving the current line. The shell keeps running.
-- The Overview tab shows the server's operating system, uptime, load average, memory, disks, listening TCP ports and logged-in users. It refreshes while shown and has a Refresh button.
+- The Overview tab explains each reading: the three load values are the last 1, 5 and 15 minutes compared with the CPU core count, RAM shows percent used with used and available memory, disk space shows the total for mounted filesystems with a breakdown per filesystem, ports show a count, and users show their terminal session. Disk totals do not include unmounted disks or swap. It refreshes while shown and has a Refresh button.
 - When the connection drops, the screen stays readable and the tab shows Reconnecting. It retries automatically with growing delays and Stop cancels the retries. A successful retry starts a fresh session in the server's folder; programs from the old session do not come back.
 - OpenChamber remembers the open server, tab and Files folder. Reloading or restarting OpenChamber opens them again and reconnects if the server was connected.
 
@@ -139,7 +139,7 @@ Remote SSH has no analytics and no server of its own. It contacts a server only 
 - Test connection and Browse folders give up after 8 seconds. A saved password or passphrase that cannot be read in 3 seconds is asked for in the form for that test. A test does not save anything.
 - One terminal for each server.
 - Automatic reconnect retries 1, 2, 4, 8, 16 and then 30 seconds apart while the network is unavailable. It stops on a changed fingerprint, a needed password or passphrase, a sign-in failure, an edit or Stop. While a file with unsaved changes is open it waits until the file is saved or discarded.
-- Overview reads Linux files and commands. A server without them shows Not reported for those fields.
+- Overview reads Linux files and commands. A server without them shows Not reported for those fields. Disk totals cover mounted filesystems only; unmounted disks and swap are not included.
 - A server stores up to 100 bookmarks and the last 8 recent folders.
 - A text file up to 1 MB opens to read and edit. A save that would grow it beyond 1 MB is refused.
 - A folder shows its first 5,000 items, and the file filter searches only the items loaded in the list.

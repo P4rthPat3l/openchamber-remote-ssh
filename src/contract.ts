@@ -260,6 +260,8 @@ export type ServerOverview = {
   os: string | null;
   uptimeSeconds: number | null;
   loadAverage: [number, number, number] | null;
+  /** Online CPUs from `/proc/stat`, for comparing with the load average. */
+  cpuCount: number | null;
   memory: { used: number; total: number } | null;
   disks: OverviewDisk[];
   /** Null when the server could not report its TCP tables. */
