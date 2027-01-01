@@ -23,8 +23,9 @@ An OpenChamber extension that adds an SSH terminal and file browser to the right
 | --- | --- |
 | Servers | Add, edit, group and remove saved servers. Sign in with a key file (OpenSSH, PEM, PuTTY `.ppk`, or a `.pub` path that finds its private key), a password, or a key held in your SSH agent. Connect through another saved server as a jump host. Hosts from `~/.ssh/config` are suggested while you type. A server can be shown in one project or in All projects. |
 | Connection test | Test the host, sign-in and key from the form, and pick a remote folder, before saving. A new host asks you to trust its fingerprint before any password is sent. |
-| Terminal | Open a full interactive shell in the server's folder. It keeps running when you leave the panel or reload the window. Ctrl+F searches the scrollback. Zoom, clear or save the scrollback. |
-| Files | Browse folders, filter by name, edit and save text files, rename, create files and folders, and delete. Hidden files are listed, folders first. |
+| Terminal | Open a full interactive shell in the server's folder. It keeps running when you leave the panel or reload the window. Ctrl+F searches the scrollback. Zoom, clear or save the scrollback. Lost connections retry automatically, and the open server, tab and folder come back after a restart. |
+| Overview | See Linux uptime, load average, memory, disk use, listening TCP ports and logged-in users on the same connection. |
+| Files | Browse folders, filter by name, edit and save text files, rename, create files and folders, and delete. Bookmark folders and files, and open recent folders from the folder bar. Hidden files are listed, folders first. |
 | Transfers | Upload files by button or drag and drop. Download asks where to save, starting in Downloads or the last folder used. |
 
 ## Use
@@ -63,12 +64,15 @@ Mistakes are checked when you press Save and shown under each field.
 - The bar above the terminal saves or clears the scrollback and changes its text size. Ctrl+=, Ctrl+- and Ctrl+0, or Cmd on a Mac, zoom too. The size runs from 8 px to 24 px and new terminals keep the last size.
 - Save scrollback writes the output to a new `.log` file in Downloads, or the home folder if Downloads is missing. The name includes the server and the time. An existing file is never replaced.
 - Clear scrollback clears the scrollback and screen, leaving the current line. The shell keeps running.
-- When the connection drops, the screen stays readable. Reconnect starts a new session in the server's folder. Programs from the old session do not come back.
+- The Overview tab shows the server's operating system, uptime, load average, memory, disks, listening TCP ports and logged-in users. It refreshes while shown and has a Refresh button.
+- When the connection drops, the screen stays readable and the tab shows Reconnecting. It retries automatically with growing delays and Stop cancels the retries. A successful retry starts a fresh session in the server's folder; programs from the old session do not come back.
+- OpenChamber remembers the open server, tab and Files folder. Reloading or restarting OpenChamber opens them again and reconnects if the server was connected.
 
 ### Files
 
 - Files starts in the server's folder. Type a path to move, or open folders and files in the list. Folders come first, then files, both by name. Hidden files are listed.
 - Press a text file up to 1 MB to edit it, with line numbers. Larger or non-text files show their size and a Download action.
+- The star in the folder bar bookmarks the folder shown, and a folder or file row's menu bookmarks that item. The bookmark button opens Places with Bookmarks and the last 8 Recent folders.
 - Press Save or Ctrl+S, Cmd+S on a Mac, to write changes back. Save is off until something changes. The new file replaces the old one in one step and keeps its permissions, its CRLF or LF line endings, and a UTF-8 BOM. Mixed line endings and old Mac line endings open read-only, because saving would change lines you did not touch.
 - If the file changed on the server since you opened it, Save does not overwrite it silently. Reload discards your changes and opens the newer copy, Overwrite replaces the server copy with yours, or Keep editing leaves both alone. A file deleted on the server is not recreated.
 - Leaving the file, the server, disconnecting, reconnecting, removing the server or closing the window with unsaved changes asks first.
@@ -133,6 +137,9 @@ Remote SSH has no analytics and no server of its own. It contacts a server only 
 - SSH agent sign-in uses the agent named by `SSH_AUTH_SOCK` on Linux and tries its keys in the agent's order. There is no key picker. An agent with many keys can exhaust a server's sign-in attempt limit, and FIDO/U2F security keys are not supported.
 - Test connection and Browse folders give up after 8 seconds. A saved password or passphrase that cannot be read in 3 seconds is asked for in the form for that test. A test does not save anything.
 - One terminal for each server.
+- Automatic reconnect retries 1, 2, 4, 8, 16 and then 30 seconds apart while the network is unavailable. It stops on a changed fingerprint, a needed password or passphrase, a sign-in failure, an edit or Stop. While a file with unsaved changes is open it waits until the file is saved or discarded.
+- Overview reads Linux files and commands. A server without them shows Not reported for those fields.
+- A server stores up to 100 bookmarks and the last 8 recent folders.
 - A text file up to 1 MB opens to read and edit. A save that would grow it beyond 1 MB is refused.
 - A folder shows its first 5,000 items, and the file filter searches only the items loaded in the list.
 - Folders are not uploaded or downloaded.
@@ -142,7 +149,7 @@ Remote SSH has no analytics and no server of its own. It contacts a server only 
 - A dropped connection during an upload or save can leave a hidden file whose name starts with `.remote-ssh-` on the server.
 - SFTP cannot hold a folder open against changes. If another program swaps a folder for a link in the moment between the check and a removal, the delete can follow it. Do not delete a folder that another user can write to and might change.
 - SFTP cannot compare and replace a file in one atomic step. A save checks the file before and after writing its hidden copy. If another program changes the file in the moment between the last check and the rename, the save can still replace that change. Do not edit a file another user is writing to.
-- Unsaved changes stay in the open panel only. Reloading or leaving the OpenChamber page asks the browser first where it allows that, but switching to another project or closing the panel from the host can discard them.
+- Unsaved changes stay in the open panel only. The saved session restores the server, tab and folder, not an editor draft. Reloading or leaving the OpenChamber page asks the browser first where it allows that, but switching to another project or closing the panel from the host can discard unsaved changes.
 - On the phone, downloading saves on the computer that runs OpenChamber, not on the phone.
 - On the phone, copying terminal text still uses Ctrl+Shift+C, which needs a hardware keyboard. There is no touch selection or copy button in the terminal.
 

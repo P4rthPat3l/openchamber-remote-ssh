@@ -2,7 +2,7 @@ import type { HostThemeTokens } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
 import { RiErrorWarningLine } from '@remixicon/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { jumpInfoOf, type ChangeAnswer, type ChangedEvent, type Server, type State, type Transfer, type TypedSecret } from '../contract.ts';
+import { jumpInfoOf, savedSessionSchema, type ChangeAnswer, type ChangedEvent, type SavedSession, type Server, type State, type Transfer, type TypedSecret } from '../contract.ts';
 import { ContextMenu, type MenuAt } from './ContextMenu.tsx';
 import { Dialog } from './Dialog.tsx';
 import { Button, Message, Spinner } from './kit.tsx';
@@ -18,12 +18,14 @@ export type Run = (path: string, body: { id: string; fingerprint?: string; secre
 
 // Events announce every change. This covers one that was lost.
 const REFRESH = 10_000;
+const SESSION_KEY = 'session';
 
 export function App({ host }: { host: Host }) {
   const [theme, setTheme] = useState<HostThemeTokens>();
   const [directory, setDirectory] = useState<string | null>();
   const { state, failure, refresh } = useServers(host, directory);
   const [view, setView] = useState<View>();
+  const [session, setSession] = useState<SavedSession | null>();
   const [menu, setMenu] = useState<MenuAt>();
   const [closeMenu] = useState(() => () => setMenu(undefined));
   const [removing, setRemoving] = useState<Server>();
@@ -32,6 +34,9 @@ export function App({ host }: { host: Host }) {
   const [guarding, setGuarding] = useState<{ body: string; label: string; action: () => void }>();
   // An open menu keeps the functions it was made with, and a job may start after it opened.
   const latestTransfer = useRef<Transfer | null>(null);
+  const hasRestored = useRef(false);
+  const sessionReadFailed = useRef(false);
+  const previousConnection = useRef<{ serverId: string; key: string } | null>(null);
 
   // A file dropped beside the list would otherwise load in place of the panel.
   useEffect(() => {
@@ -59,12 +64,83 @@ export function App({ host }: { host: Host }) {
   );
   useEffect(() => host.onDirectory(setDirectory), [host]);
 
-  // A panel that loads again, such as after a reload or in another project, shows the open session.
-  const connected = state?.servers.filter(({ connection }) => connection.status === 'connected') ?? [];
-  const shown: View = view ?? (connected.length === 1 && connected[0] ? { name: 'server', id: connected[0].id, tab: 'terminal' } : { name: 'list' });
   useEffect(() => {
-    if (state && !view) setView(shown);
-  });
+    let isLive = true;
+    let reading: ReturnType<Host['storage']['get']>;
+    try {
+      reading = host.storage.get(SESSION_KEY);
+    } catch {
+      sessionReadFailed.current = true;
+      setSession(null);
+      return;
+    }
+    reading.then(
+      (value) => {
+        if (!isLive) return;
+        const parsed = savedSessionSchema.safeParse(value);
+        setSession(parsed.success ? parsed.data : null);
+      },
+      () => {
+        if (!isLive) return;
+        sessionReadFailed.current = true;
+        setSession(null);
+      },
+    );
+    return () => {
+      isLive = false;
+    };
+  }, [host]);
+
+  useEffect(() => {
+    if (session === undefined) return;
+    if (session === null) {
+      if (sessionReadFailed.current) return;
+      void host.storage.delete(SESSION_KEY).catch(() => {});
+    } else {
+      sessionReadFailed.current = false;
+      void host.storage.set(SESSION_KEY, session).catch(() => {});
+    }
+  }, [host, session]);
+
+  const connected = state?.servers.filter(({ connection }) => connection.status === 'connected') ?? [];
+  const shown: View = view ?? { name: 'list' };
+
+  // Restore the open server, tab and folder after a reload or OpenChamber restart.
+  useEffect(() => {
+    if (!state || view || session === undefined || hasRestored.current) return;
+    hasRestored.current = true;
+    const savedServer = session ? state.servers.find(({ id }) => id === session.serverId) : undefined;
+    if (session && savedServer) {
+      setView({ name: 'server', id: savedServer.id, tab: session.tab });
+      if (session.wantsConnection && (savedServer.connection.status === 'idle' || (savedServer.connection.status === 'ended' && savedServer.connection.reason === 'lost'))) {
+        void post(host, '/connect', { id: savedServer.id, secret: null }).catch(() => {}).finally(refresh);
+      }
+      return;
+    }
+    if (!session && connected.length === 1 && connected[0]) {
+      setView({ name: 'server', id: connected[0].id, tab: 'terminal' });
+      setSession({ serverId: connected[0].id, tab: 'terminal', folder: '', wantsConnection: true });
+      return;
+    }
+    if (session) setSession(null);
+    setView({ name: 'list' });
+  }, [state, session, view, host, refresh]);
+
+  // Keep the session's connection wish in step with connection changes the user makes.
+  useEffect(() => {
+    if (!state || !session) return;
+    const server = state.servers.find(({ id }) => id === session.serverId);
+    if (!server) return;
+    const { connection } = server;
+    const key = connection.status === 'ended' ? `ended:${connection.reason}` : connection.status;
+    const previous = previousConnection.current;
+    previousConnection.current = { serverId: session.serverId, key };
+    if (!previous || previous.serverId !== session.serverId || previous.key === key) return;
+    let wantsConnection = session.wantsConnection;
+    if (key === 'idle' || key === 'failed' || key === 'ended:exit') wantsConnection = false;
+    else if (key === 'connected' || key === 'connecting' || key === 'reconnecting' || key === 'trust' || key === 'secret' || key === 'ended:lost') wantsConnection = true;
+    if (wantsConnection !== session.wantsConnection) setSession({ ...session, wantsConnection });
+  }, [state, session]);
 
   const run: Run = async (path, body) => {
     let isDone = false;
@@ -79,7 +155,7 @@ export function App({ host }: { host: Host }) {
     return isDone;
   };
 
-  if (!theme || (!state && !failure)) {
+  if (!theme || (!state && !failure) || session === undefined) {
     return (
       <div className="app loading" data-testid="app-loading">
         <Spinner />
@@ -99,12 +175,15 @@ export function App({ host }: { host: Host }) {
   const editingServer = shown.name === 'form' && shown.serverId ? state.servers.find(({ id }) => id === shown.serverId) : undefined;
   const connect = (id: string, secret: TypedSecret | null = null, tab: Tab = 'terminal') => {
     setView({ name: 'server', id, tab });
+    setSession((previous) => ({ serverId: id, tab, folder: previous?.serverId === id ? previous.folder : '', wantsConnection: true }));
     void run('/connect', { id, secret });
   };
   const open = ({ id, connection }: Server, tab: Tab) => {
     // Connecting clears the terminal, and an ended one may still be read.
-    if (connection.status === 'ended') setView({ name: 'server', id, tab });
-    else connect(id, null, tab);
+    if (connection.status === 'ended') {
+      setView({ name: 'server', id, tab });
+      setSession((previous) => ({ serverId: id, tab, folder: previous?.serverId === id ? previous.folder : '', wantsConnection: connection.reason === 'lost' }));
+    } else connect(id, null, tab);
   };
   const { transfer } = state;
   latestTransfer.current = transfer;
@@ -113,7 +192,14 @@ export function App({ host }: { host: Host }) {
     const job = latestTransfer.current;
     return job?.status === 'running' && job.serverId === server.id ? job : null;
   };
-  const disconnect = (server: Server) => void run('/disconnect', { id: server.id });
+  const disconnect = (server: Server) => {
+    setSession((previous) => (previous && previous.serverId === server.id ? { ...previous, wantsConnection: false } : previous));
+    void run('/disconnect', { id: server.id });
+  };
+  const backToList = () => {
+    setView({ name: 'list' });
+    setSession(null);
+  };
   const edit = (server: Server) => setView({ name: 'form', isForProject: server.project !== null, serverId: server.id });
   const unsavedFor = (server: Server) => (openServer?.id === server.id ? dirtyFile : null);
   const openMenu: OpenMenu = (server, at) => {
@@ -142,7 +228,7 @@ export function App({ host }: { host: Host }) {
             else void copy(host, result.command);
           },
         },
-        ...(['connecting', 'connected'].includes(server.connection.status)
+        ...(['connecting', 'reconnecting', 'connected'].includes(server.connection.status)
           ? [{ id: 'disconnect', label: 'Disconnect', onPick: () => (stoppedBy(server) || dirty ? setDisconnecting(server) : disconnect(server)) }]
           : []),
         { id: 'remove', label: 'Remove server', isDestructive: true, onPick: () => setRemoving(server) },
@@ -167,7 +253,7 @@ export function App({ host }: { host: Host }) {
           directory={state.project === null ? null : (directory ?? null)}
           isForProject={shown.isForProject}
           canSaveSecrets={state.canSaveSecrets}
-          onClose={() => setView({ name: 'list' })}
+          onClose={backToList}
           onSaved={refresh}
           onConnect={connect}
         />
@@ -182,10 +268,15 @@ export function App({ host }: { host: Host }) {
           transfer={transfer}
           directory={directory ?? null}
           tab={shown.name === 'server' ? shown.tab : 'terminal'}
-          onTab={(tab) => setView({ name: 'server', id: openServer.id, tab })}
-          onBack={() => setView({ name: 'list' })}
+          onTab={(tab) => {
+            setView({ name: 'server', id: openServer.id, tab });
+            setSession((previous) => (previous && previous.serverId === openServer.id ? { ...previous, tab } : previous));
+          }}
+          onBack={backToList}
           onEdit={() => edit(openServer)}
           onMenu={openMenu}
+          initialFolder={session?.serverId === openServer.id ? session.folder : undefined}
+          onFolder={(path) => setSession((previous) => (previous && previous.serverId === openServer.id ? { ...previous, folder: path } : previous))}
           dirtyFile={dirtyFile}
           onDirtyChange={setDirtyFile}
         />
@@ -239,6 +330,7 @@ export function App({ host }: { host: Host }) {
             void run('/server/remove', { id: server.id }).then((isRemoved) => {
               if (!isRemoved) return;
               setDirtyFile(null);
+              setSession((previous) => (previous?.serverId === server.id ? null : previous));
               setView({ name: 'list' });
             });
           }}

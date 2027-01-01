@@ -762,7 +762,7 @@ test('a saved wrong jump secret stays saved while a typed one is used only for t
   await service.post('/disconnect', { id: 'jump-saved-wrong' });
 });
 
-test('a jump closing after the target is connected ends the target as lost and reconnect works', async () => {
+test('a jump closing after the target is connected reconnects the target with a new shell', async () => {
   const proxy = await startProxy(jumpSshd.port);
   try {
     await service.save({ id: 'jump-lost', name: 'jump-lost', host: '127.0.0.1', port: proxy.port, user: 'deploy', keyPath: jumpSshd.keyPath, secret: { kind: 'forget' } });
@@ -775,12 +775,12 @@ test('a jump closing after the target is connected ends the target as lost and r
     const first = await service.settled('target-lost', 'connected');
     const firstShell = first.shell?.id;
     proxy.cut();
-    const lost = await service.settled('target-lost', 'ended');
-    expect(lost.connection).toMatchObject({ status: 'ended', reason: 'lost' });
-    await service.connect('target-lost');
-    const again = await service.settled('target-lost', 'connected');
+    let again = await service.settled('target-lost', 'connected');
+    for (const start = Date.now(); again.shell?.id === firstShell; again = await service.settled('target-lost', 'connected')) {
+      if (Date.now() - start > 10_000) throw new Error('the target did not reconnect automatically');
+      await Bun.sleep(50);
+    }
     expect(again.connection.status).toBe('connected');
-    expect(again.shell?.id).toBeDefined();
     expect(again.shell?.id).not.toBe(firstShell);
     await Bun.sleep(100);
     expect((await service.server('target-lost')).connection.status).toBe('connected');

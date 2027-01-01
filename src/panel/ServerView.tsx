@@ -1,21 +1,23 @@
 import type { HostThemeTokens } from '@openchamber/sdk';
 import { RiArrowLeftLine, RiErrorWarningLine, RiLoader4Line, RiMoreFill, RiShutDownLine } from '@remixicon/react';
 import { useEffect, useRef, useState } from 'react';
-import type { JumpInfo, Server, Transfer, TypedSecret } from '../contract.ts';
+import type { JumpInfo, PanelTab, Server, Transfer, TypedSecret } from '../contract.ts';
 import type { Run } from './App.tsx';
 import { below } from './ContextMenu.tsx';
 import { Dialog } from './Dialog.tsx';
 import { SecretField } from './Field.tsx';
 import { FilesView } from './FilesView.tsx';
 import { Button, Fingerprint, IconButton, Message } from './kit.tsx';
+import { OverviewView } from './OverviewView.tsx';
 import { statusOf, type OpenMenu } from './Servers.tsx';
-import type { Host } from './service.ts';
+import { post, type Host } from './service.ts';
 import { TerminalView } from './TerminalView.tsx';
 
-export type Tab = 'terminal' | 'files';
+export type Tab = PanelTab;
 const TABS = [
   { tab: 'terminal', label: 'Terminal' },
   { tab: 'files', label: 'Files' },
+  { tab: 'overview', label: 'Overview' },
 ] as const;
 
 export function ServerView(props: {
@@ -31,6 +33,9 @@ export function ServerView(props: {
   onBack: () => void;
   onEdit: () => void;
   onMenu: OpenMenu;
+  /** The folder restored from the last session, when it belongs to this server. */
+  initialFolder?: string;
+  onFolder: (path: string) => void;
   /** The open file's name when it has changes not yet on the server. */
   dirtyFile: string | null;
   onDirtyChange: (name: string | null) => void;
@@ -38,6 +43,22 @@ export function ServerView(props: {
   const { server, run, tab } = props;
   const { connection, shell, id } = server;
   const [isTargetSecretSaved, setIsTargetSecretSaved] = useState(server.hasSecret);
+  const holdQueue = useRef<Promise<void>>(Promise.resolve());
+  const sendHold = (isHeld: boolean) => {
+    holdQueue.current = holdQueue.current.then(
+      () => post(props.host, '/reconnect/hold', { id, isHeld }).then(() => {}, () => {}),
+      () => {},
+    );
+  };
+  useEffect(() => {
+    sendHold(props.dirtyFile !== null);
+  }, [props.host, id, props.dirtyFile]);
+  useEffect(
+    () => () => {
+      sendHold(false);
+    },
+    [props.host, id],
+  );
   const lastSecretRole = useRef<'jump' | 'target' | null>(null);
   const secretRole = connection.status === 'secret' ? (connection.jump ? 'jump' : 'target') : null;
   useEffect(() => {
@@ -54,10 +75,14 @@ export function ServerView(props: {
   const [isAskingToReconnect, setIsAskingToReconnect] = useState(false);
   const status = statusOf(server) ?? { text: 'Not connected', tone: 'muted' };
   const tabs = useRef<HTMLDivElement>(null);
-  // Files stays once opened, and a new session reads the folder that was shown last.
+  // Files and Overview stay once opened, and a new session reads the folder that was shown last.
   const hasFiles = useRef(false);
   hasFiles.current ||= tab === 'files';
-  const folder = useRef(server.folder || '~');
+  const hasOverview = useRef(false);
+  hasOverview.current ||= tab === 'overview';
+  const folder = useRef(props.initialFolder || server.folder || '~');
+  const isReconnecting = connection.status === 'reconnecting' || (connection.status === 'connecting' && connection.isReconnecting === true);
+  const lostAt = connection.status === 'reconnecting' ? connection.at : connection.status === 'ended' ? connection.at : null;
   return (
     <div className="server-view" data-testid="server">
       <header className="header">
@@ -72,7 +97,19 @@ export function ServerView(props: {
           <RiMoreFill />
         </IconButton>
       </header>
-      {connection.status === 'ended' ? (
+      {isReconnecting ? (
+        <div className="notice" role="status" data-testid="server-reconnecting">
+          <span>
+            {lostAt !== null ? `Connection lost at ${new Date(lostAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}. Reconnecting…` : 'Reconnecting…'}
+          </span>
+          <Button
+            testId="server-stop-reconnect-button"
+            label="Stop"
+            disabled={props.dirtyFile !== null}
+            onClick={() => void run('/disconnect', { id })}
+          />
+        </div>
+      ) : connection.status === 'ended' ? (
         <div className="notice" role="status" data-testid="server-ended">
           <span>
             {connection.reason === 'exit' ? 'Session ended' : 'Connection lost'} at {new Date(connection.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
@@ -93,7 +130,11 @@ export function ServerView(props: {
             onKeyDown={(event) => {
               if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
               event.preventDefault();
-              [...event.currentTarget.querySelectorAll('button')].find((button) => button !== event.target)?.focus();
+              const buttons = [...event.currentTarget.querySelectorAll('button')];
+              const index = event.target instanceof HTMLButtonElement ? buttons.indexOf(event.target) : -1;
+              if (index < 0) return;
+              const step = event.key === 'ArrowRight' ? 1 : -1;
+              buttons[(index + step + buttons.length) % buttons.length]?.focus();
             }}
           >
             {TABS.map((option) => (
@@ -127,7 +168,6 @@ export function ServerView(props: {
             {hasFiles.current ? (
               <div className="layer" role="tabpanel" aria-label="Files" data-hidden={tab !== 'files'}>
                 <FilesView
-                  key={shell.id}
                   host={props.host}
                   serverId={id}
                   serverName={server.name}
@@ -135,11 +175,19 @@ export function ServerView(props: {
                   transfer={props.transfer}
                   directory={props.directory}
                   folder={folder.current}
+                  bookmarks={server.bookmarks}
+                  recents={server.recents}
                   onFolder={(path) => {
                     folder.current = path;
+                    props.onFolder(path);
                   }}
                   onDirtyChange={props.onDirtyChange}
                 />
+              </div>
+            ) : null}
+            {hasOverview.current ? (
+              <div className="layer" role="tabpanel" aria-label="Overview" data-hidden={tab !== 'overview'}>
+                <OverviewView host={props.host} serverId={id} isConnected={connection.status === 'connected'} isShown={tab === 'overview'} />
               </div>
             ) : null}
           </div>
@@ -173,7 +221,7 @@ export function ServerView(props: {
         <Dialog
           testId="server-reconnect-unsaved"
           title="Reconnect and discard changes?"
-          body={`Reconnecting starts a new session and discards your unsaved changes to ${props.dirtyFile}. Save the file first to keep them.`}
+          body={`The connection is closed, so reconnecting now discards your unsaved changes to ${props.dirtyFile}. Keep editing to keep them.`}
           confirmLabel="Discard and reconnect"
           isDestructive
           onCancel={() => setIsAskingToReconnect(false)}

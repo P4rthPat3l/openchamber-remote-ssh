@@ -14,7 +14,9 @@ export function statusOf({ connection }: Server): { text: string; tone: 'success
     case 'idle':
       return null;
     case 'connecting':
-      return { text: 'Connecting…', tone: 'muted' };
+      return { text: connection.isReconnecting ? 'Reconnecting…' : 'Connecting…', tone: 'muted' };
+    case 'reconnecting':
+      return { text: 'Reconnecting…', tone: 'muted' };
     case 'trust':
       return connection.trusted ? { text: 'Fingerprint changed', tone: 'error' } : { text: 'Waiting for you', tone: 'muted' };
     case 'secret':
@@ -67,7 +69,8 @@ export function Servers(props: { state: State; onAdd: (isForProject: boolean) =>
 
 function ServerRow({ server, onOpen, onMenu }: { server: Server; onOpen: (tab: Tab) => void; onMenu: OpenMenu }) {
   const status = statusOf(server);
-  const Icon = server.connection.status === 'connecting' ? RiLoader4Line : status?.tone === 'error' ? RiErrorWarningLine : RiServerLine;
+  const isWaiting = server.connection.status === 'connecting' || server.connection.status === 'reconnecting';
+  const Icon = isWaiting ? RiLoader4Line : status?.tone === 'error' ? RiErrorWarningLine : RiServerLine;
   return (
     <div
       className="server-row"
@@ -86,7 +89,7 @@ function ServerRow({ server, onOpen, onMenu }: { server: Server; onOpen: (tab: T
         title={`${server.name}\n${addressOf(server)}`}
         {...longPressMenu((x, y, origin) => onMenu(server, { x, y, origin }))}
       >
-        <Icon className={server.connection.status === 'connecting' ? 'spinning' : status?.tone} />
+        <Icon className={isWaiting ? 'spinning' : status?.tone} />
         <span className="server-text">
           <span className="server-name">{server.name}</span>
           <span className="server-address muted">{addressOf(server)}</span>

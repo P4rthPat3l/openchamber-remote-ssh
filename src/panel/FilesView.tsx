@@ -1,13 +1,30 @@
 import { moveListSelection, navigationKey } from '@openchamber/sdk/ui';
-import { RiArrowUpLine, RiCloseLine, RiDownload2Line, RiErrorWarningLine, RiFileAddLine, RiFileLine, RiFolderAddLine, RiFolderLine, RiFolderOpenLine, RiMoreFill, RiRefreshLine, RiSearchLine } from '@remixicon/react';
+import {
+  RiArrowUpLine,
+  RiBookmarkLine,
+  RiCloseLine,
+  RiDownload2Line,
+  RiErrorWarningLine,
+  RiFileAddLine,
+  RiFileLine,
+  RiFolderAddLine,
+  RiFolderLine,
+  RiFolderOpenLine,
+  RiMoreFill,
+  RiRefreshLine,
+  RiSearchLine,
+  RiStarFill,
+  RiStarLine,
+} from '@remixicon/react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent } from 'react';
-import type { FileEntry, ListAnswer, Transfer, UploadCheckAnswer } from '../contract.ts';
+import type { Bookmark, FileEntry, ListAnswer, Transfer, UploadCheckAnswer } from '../contract.ts';
 import { below, ContextMenu, longPressMenu, type MenuAt } from './ContextMenu.tsx';
 import { Dialog } from './Dialog.tsx';
 import { FileReader, sizeText } from './FileReader.tsx';
 import { Button, IconButton, Message, Spinner } from './kit.tsx';
 import { NameDialog } from './NameDialog.tsx';
 import { joinPath, parentPath } from './paths.ts';
+import { PlacesMenu } from './PlacesMenu.tsx';
 import { SaveDialog } from './SaveDialog.tsx';
 import { copy, messageOf, post, ServiceFailure, type Host } from './service.ts';
 import { uploadFiles } from './upload.ts';
@@ -41,11 +58,13 @@ type Props = {
   /** Where to start. */
   folder: string;
   onFolder: (path: string) => void;
+  bookmarks: Bookmark[];
+  recents: string[];
   /** The open file with changes not yet on the server, or null. */
   onDirtyChange?: (name: string | null) => void;
 };
 
-export function FilesView({ host, serverId, serverName, isConnected, transfer, directory, folder, onFolder, onDirtyChange }: Props) {
+export function FilesView({ host, serverId, serverName, isConnected, transfer, directory, folder, onFolder, bookmarks, recents, onDirtyChange }: Props) {
   const [list, setList] = useState<ListAnswer>();
   const [failed, setFailed] = useState<{ path: string; message: string }>();
   const [isLoading, setIsLoading] = useState(false);
@@ -54,6 +73,8 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
   const [file, setFile] = useState<{ folder: string; entry: FileEntry }>();
   const [menu, setMenu] = useState<MenuAt>();
   const [closeMenu] = useState(() => () => setMenu(undefined));
+  const [placesAt, setPlacesAt] = useState<Omit<MenuAt, 'items'>>();
+  const [closePlaces] = useState(() => () => setPlacesAt(undefined));
   const [saving, setSaving] = useState<{ path: string; name: string }>();
   /** An upload that waits for the user to agree to replace these names. */
   const [asking, setAsking] = useState<{ folder: string; files: File[]; taken: UploadCheckAnswer['taken'] }>();
@@ -77,12 +98,13 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
   const busy = !isConnected ? 'Connect again first.' : transfer?.status === 'running' ? `Wait until the ${transfer.kind} ends.` : undefined;
   /** A new name during a delete would lead it to other items. */
   const changeRefusal = !isConnected || (transfer?.kind === 'delete' && transfer.serverId === serverId) ? busy : undefined;
+  const isFolderBookmarked = list !== undefined && failed === undefined && bookmarks.some((bookmark) => bookmark.path === list.path);
   const shownEntries = useMemo(() => {
     const needle = filter.toLowerCase();
     return !list || needle === '' ? (list?.entries ?? []) : list.entries.filter((entry) => entry.name.toLowerCase().includes(needle));
   }, [list, filter]);
 
-  const load = async (path: string) => {
+  const load = async (path: string, openFile?: { name: string; path: string }) => {
     if (!isConnected) return;
     const request = ++latest.current;
     // Something typed and not opened gives way to the folder that is.
@@ -95,6 +117,12 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
       setList(answer);
       setFailed(undefined);
       onFolder(answer.path);
+      void post(host, '/paths/recent', { id: serverId, path: answer.path }).catch(() => {});
+      if (openFile) {
+        const entry = answer.entries.find((candidate) => candidate.name === openFile.name);
+        if (entry?.kind === 'file') setFile({ folder: answer.path, entry });
+        else void host.toast({ kind: 'error', message: `There is no file at ${openFile.path}.` });
+      }
     } catch (error) {
       if (request !== latest.current) return;
       // An ended session is shown as such, and the list stays.
@@ -104,7 +132,37 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
     setIsLoading(false);
   };
 
+  const changeBookmark = async (path: string, kind: Bookmark['kind'], isOn: boolean) => {
+    try {
+      await post(host, '/paths/bookmark', { id: serverId, path, kind, isOn });
+    } catch (error) {
+      await host.toast({ kind: 'error', message: messageOf(error) });
+    }
+  };
+
+  const openBookmark = (bookmark: Bookmark) => {
+    if (!isConnected) return void host.toast({ kind: 'error', message: 'Connect again first.' });
+    setFilter('');
+    if (bookmark.kind === 'folder') return void load(bookmark.path);
+    const cut = bookmark.path.lastIndexOf('/');
+    const parent = cut <= 0 ? '/' : bookmark.path.slice(0, cut);
+    void load(parent, { name: bookmark.path.slice(cut + 1), path: bookmark.path });
+  };
+
+  const openRecent = (path: string) => {
+    if (!isConnected) return void host.toast({ kind: 'error', message: 'Connect again first.' });
+    setFilter('');
+    void load(path);
+  };
+
   useEffect(() => void load(folder), []);
+  const wasConnected = useRef(isConnected);
+  useEffect(() => {
+    if (wasConnected.current === isConnected) return;
+    wasConnected.current = isConnected;
+    if (!isConnected) return;
+    void load(failed?.path ?? list?.path ?? folder);
+  }, [isConnected]);
   useEffect(() => {
     setFilter('');
   }, [list?.path]);
@@ -231,6 +289,7 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
   const openMenu = (entry: FileEntry, index: number, at: Omit<MenuAt, 'items'>) => {
     if (!list) return;
     const path = joinPath(list.path, entry.name);
+    const isBookmarked = bookmarks.some((bookmark) => bookmark.path === path);
     setMenu({
       ...at,
       items: [
@@ -243,6 +302,15 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
           : []),
         { id: 'rename', label: 'Rename', disabledReason: changeRefusal, onPick: () => askName(entry) },
         { id: 'copy', label: 'Copy path', onPick: () => void copy(host, path) },
+        ...(entry.kind === 'other'
+          ? []
+          : [
+              {
+                id: 'bookmark',
+                label: isBookmarked ? 'Remove bookmark' : 'Bookmark',
+                onPick: () => void changeBookmark(path, entry.kind === 'folder' ? 'folder' : 'file', !isBookmarked),
+              },
+            ]),
         { id: 'delete', label: 'Delete from server', isDestructive: true, disabledReason: busy, onPick: () => askDelete(entry, index) },
       ],
     });
@@ -287,6 +355,19 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
             <RiRefreshLine className={isLoading ? 'spinning' : undefined} />
           </IconButton>
           <div className="folder-actions">
+            <IconButton
+              testId="files-bookmark-folder-button"
+              label={isFolderBookmarked ? 'Remove bookmark for this folder' : 'Bookmark this folder'}
+              title={!list || failed ? 'Open a folder first.' : undefined}
+              disabled={!list || failed !== undefined}
+              isPressed={isFolderBookmarked}
+              onClick={() => list && void changeBookmark(list.path, 'folder', !isFolderBookmarked)}
+            >
+              {isFolderBookmarked ? <RiStarFill /> : <RiStarLine />}
+            </IconButton>
+            <IconButton testId="files-places-button" label="Bookmarks and recent folders" onClick={(event) => setPlacesAt(below(event.currentTarget))}>
+              <RiBookmarkLine />
+            </IconButton>
             <IconButton
               testId="files-new-file-button"
               label="New file (Alt+N)"
@@ -471,6 +552,17 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
         />
       ) : null}
       {menu ? <ContextMenu testId="files-menu" at={menu} onClose={closeMenu} /> : null}
+      {placesAt ? (
+        <PlacesMenu
+          at={placesAt}
+          bookmarks={bookmarks}
+          recents={recents}
+          onOpen={openBookmark}
+          onRecent={openRecent}
+          onRemove={(path) => void changeBookmark(path, bookmarks.find((bookmark) => bookmark.path === path)?.kind ?? 'folder', false)}
+          onClose={closePlaces}
+        />
+      ) : null}
       {saving ? <SaveDialog host={host} serverId={serverId} path={saving.path} name={saving.name} directory={directory} onClose={() => setSaving(undefined)} /> : null}
       {naming ? (
         <NameDialog

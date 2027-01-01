@@ -54,7 +54,7 @@ export async function pickFromMenu(page: Page, item: 'edit' | 'copy' | 'disconne
   await page.getByTestId(`server-menu-${item}-button`).click();
 }
 
-export const tab = (page: Page, name: 'terminal' | 'files') => page.getByTestId(`server-tabs-${name}`);
+export const tab = (page: Page, name: 'terminal' | 'files' | 'overview') => page.getByTestId(`server-tabs-${name}`);
 export const path = (page: Page) => page.getByTestId('files-path-input');
 export const row = (page: Page, name: string) => page.locator('.file-row').filter({ has: page.getByText(name, { exact: true }) });
 export async function show(page: Page, folder: string) {

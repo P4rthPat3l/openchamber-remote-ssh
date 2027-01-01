@@ -12,7 +12,7 @@ if (!script) throw new AggregateError(bundle.logs, 'failed to build the harness'
 
 const sshd = await startSshd();
 const agent = await startAgent([sshd.keyPath]);
-const service = await startService(undefined, { agentSocket: agent.socket });
+let service = await startService(undefined, { agentSocket: agent.socket });
 process.on('SIGTERM', () => {
   service.stop();
   agent.stop();
@@ -49,6 +49,13 @@ Bun.serve({
     if (pathname === '/harness.js') return new Response(script, { headers: { 'content-type': 'text/javascript', ...cors } });
     if (pathname === '/style.css' || pathname === '/xterm.css') return new Response(Bun.file(join(root, 'panel', pathname)), { headers: cors });
     if (pathname === '/sshd') return Response.json({ port: sshd.port, keyPath: sshd.keyPath, lockedKeyPath: sshd.lockedKeyPath, home: service.home }, { headers: cors });
+    if (pathname === '/restart-service' && request.method === 'POST') {
+      const folder = service.dataFolder;
+      service.stop();
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      service = await startService(folder, { agentSocket: agent.socket });
+      return Response.json({ ok: true }, { headers: cors });
+    }
     if (pathname === '/events') {
       let listener: (event: ChangedEvent) => void;
       const stream = new ReadableStream<Uint8Array>({

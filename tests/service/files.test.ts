@@ -634,3 +634,53 @@ test('what vanishes while a folder is deleted is no failure', async () => {
   expect(fake.removed).toEqual(['/x/tree/gone', '/x/tree/sub/precious', '/x/tree/sub', '/x/tree']);
   fake.stop();
 });
+
+test('bookmarks toggle per server, recent folders keep order without duplicates, and saving a server keeps them', async () => {
+  const id = 'places';
+  await service.save({ id, name: 'places', port: sshd.port, keyPath: sshd.keyPath });
+  expect(await service.server(id)).toMatchObject({ bookmarks: [], recents: [] });
+  const bookmark = (path: string, kind: 'folder' | 'file', isOn: boolean) => service.post('/paths/bookmark', { id, path, kind, isOn });
+  expect((await bookmark('/srv/files', 'folder', true)).status).toBe(200);
+  expect((await bookmark('/srv/files/notes.txt', 'file', true)).status).toBe(200);
+  // Adding the same folder again keeps one entry in place.
+  expect((await bookmark('/srv/files', 'folder', true)).status).toBe(200);
+  expect((await service.server(id)).bookmarks).toEqual([
+    { path: '/srv/files', kind: 'folder' },
+    { path: '/srv/files/notes.txt', kind: 'file' },
+  ]);
+  expect((await bookmark('/srv/files/notes.txt', 'folder', true)).status).toBe(200);
+  expect((await service.server(id)).bookmarks).toEqual([
+    { path: '/srv/files', kind: 'folder' },
+    { path: '/srv/files/notes.txt', kind: 'folder' },
+  ]);
+  expect((await bookmark('/srv/files/notes.txt', 'file', false)).status).toBe(200);
+  expect((await service.server(id)).bookmarks).toEqual([{ path: '/srv/files', kind: 'folder' }]);
+  expect((await service.post('/paths/bookmark', { id: 'missing', path: '/srv', kind: 'folder', isOn: true })).body.error?.code).toBe('NOT_FOUND');
+
+  for (const path of ['/one', '/two', '/three', '/four', '/five', '/six', '/seven', '/eight', '/nine']) {
+    expect((await service.post('/paths/recent', { id, path })).status).toBe(200);
+  }
+  expect((await service.server(id)).recents).toEqual(['/nine', '/eight', '/seven', '/six', '/five', '/four', '/three', '/two']);
+  await service.post('/paths/recent', { id, path: '/five' });
+  expect((await service.server(id)).recents).toEqual(['/five', '/nine', '/eight', '/seven', '/six', '/four', '/three', '/two']);
+  expect((await service.post('/paths/recent', { id: 'missing', path: '/srv' })).body.error?.code).toBe('NOT_FOUND');
+
+  await service.save({ id, name: 'renamed', port: sshd.port, keyPath: sshd.keyPath, secret: { kind: 'keep' } });
+  expect(await service.server(id)).toMatchObject({
+    name: 'renamed',
+    bookmarks: [{ path: '/srv/files', kind: 'folder' }],
+    recents: ['/five', '/nine', '/eight', '/seven', '/six', '/four', '/three', '/two'],
+  });
+}, 20_000);
+
+test('a server accepts at most 100 bookmarks', async () => {
+  const id = 'many-bookmarks';
+  await service.save({ id, name: 'many', port: sshd.port, keyPath: sshd.keyPath });
+  for (let index = 0; index < 100; index += 1) {
+    expect((await service.post('/paths/bookmark', { id, path: `/path-${index}`, kind: 'folder', isOn: true })).status).toBe(200);
+  }
+  expect((await service.server(id)).bookmarks).toHaveLength(100);
+  const refused = await service.post('/paths/bookmark', { id, path: '/path-100', kind: 'folder', isOn: true });
+  expect(refused.body.error).toEqual({ code: 'CONFLICT', message: 'You can bookmark up to 100 paths on a server.' });
+  expect((await service.server(id)).bookmarks).toHaveLength(100);
+}, 20_000);

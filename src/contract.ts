@@ -3,6 +3,10 @@ import { z } from 'zod';
 const id = z.string().regex(/^[\w-]{1,64}$/);
 const line = z.string().trim().max(1000).regex(/^\P{Cc}*$/u, 'Remove the line breaks and control characters.');
 const size = { cols: z.number().int().min(1).max(1000), rows: z.number().int().min(1).max(1000) };
+const remotePath = z.string().min(1).max(4096).startsWith('/');
+const bookmarkKinds = ['folder', 'file'] as const;
+const bookmarkSchema = z.object({ path: remotePath, kind: z.enum(bookmarkKinds) });
+export type Bookmark = z.infer<typeof bookmarkSchema>;
 
 const serverFields = {
   id,
@@ -90,6 +94,10 @@ export const downloadRequest = z.object({ id, path: z.string(), folder: z.string
 export const transferRequest = z.object({ id });
 export const keyRequest = z.object({ path: line });
 export const trustRequest = z.object({ id, fingerprint: z.string() });
+export const bookmarkRequest = z.object({ id, path: remotePath, kind: z.enum(bookmarkKinds), isOn: z.boolean() });
+export const recentRequest = z.object({ id, path: remotePath });
+export const overviewRequest = z.object({ id });
+export const reconnectHoldRequest = z.object({ id, isHeld: z.boolean() });
 export const readRequest = z.object({ id, shell: id, after: z.number().int().min(0) });
 export const inputRequest = z.object({ id, shell: id, viewer: id, ...size, data: z.string() });
 export const sizeRequest = z.object({ id, shell: id, viewer: id, ...size, isFocused: z.boolean() });
@@ -135,6 +143,8 @@ export const storeSchema = z.object({
       secretRevision: z.number().int().min(0).default(0),
       project: z.string().nullable(),
       trust: z.object({ type: z.string(), fingerprint: z.string(), at: z.number() }).nullable(),
+      bookmarks: z.array(bookmarkSchema).max(100).default([]),
+      recents: z.array(remotePath).max(8).default([]),
     }),
   ),
 });
@@ -171,9 +181,20 @@ export const jumpInfoOf = (server: StoredServer): JumpInfo => ({
 export const jumpIdentityOf = (jump: Pick<JumpInfo, 'id' | 'host' | 'port' | 'user' | 'auth' | 'keyPath' | 'trust'>): string =>
   JSON.stringify([jump.id, jump.host, jump.port, jump.user, jump.auth, jump.keyPath, jump.trust?.fingerprint ?? null]);
 
+const panelTabs = ['terminal', 'files', 'overview'] as const;
+export type PanelTab = (typeof panelTabs)[number];
+export const savedSessionSchema = z.object({
+  serverId: id,
+  tab: z.enum(panelTabs),
+  folder: z.string().max(4096),
+  wantsConnection: z.boolean(),
+});
+export type SavedSession = z.infer<typeof savedSessionSchema>;
+
 export type Connection =
   | { status: 'idle' }
-  | { status: 'connecting' }
+  | { status: 'connecting'; isReconnecting?: boolean }
+  | { status: 'reconnecting'; at: number; attempt: number }
   | { status: 'trust'; fingerprint: string; trusted: { fingerprint: string; at: number } | null }
   /** Waits for a password or passphrase that is not saved, or was wrong. `jump` marks the jump host's question. */
   | { status: 'secret'; isWrong: boolean; challenge: string; jump?: JumpInfo }
@@ -229,6 +250,20 @@ export type KeyAnswer = { key: KnownKey | null };
 export type FileEntry = { name: string; kind: 'folder' | 'file' | 'other'; isLink: boolean; size: number; modifiedAt: number };
 /** `path` is absolute. `more` counts the entries left out of a long folder. */
 export type ListAnswer = { path: string; entries: FileEntry[]; more: number };
+export type OverviewDisk = { mount: string; filesystem: string; used: number; total: number };
+export type OverviewUser = { name: string; terminal: string };
+export type ServerOverview = {
+  os: string | null;
+  uptimeSeconds: number | null;
+  loadAverage: [number, number, number] | null;
+  memory: { used: number; total: number } | null;
+  disks: OverviewDisk[];
+  /** Null when the server could not report its TCP tables. */
+  listeningPorts: number[] | null;
+  /** Null when the server could not run `who`. */
+  users: OverviewUser[] | null;
+  collectedAt: number;
+};
 export type LineEnding = 'lf' | 'crlf' | 'cr' | 'mixed' | 'none';
 export type FileAnswer = { path: string; size: number } & (
   | { kind: 'text'; text: string; version: string; lineEnding: LineEnding; hasBom: boolean }

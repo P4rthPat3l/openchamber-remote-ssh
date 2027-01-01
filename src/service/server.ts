@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { ZodError } from 'zod';
 import {
+  bookmarkRequest,
   connectRequest,
   deleteRequest,
   downloadRequest,
@@ -11,11 +12,14 @@ import {
   localFolderRequest,
   localRequest,
   nameRequest,
+  overviewRequest,
   partQuery,
   probeCloseRequest,
   probeListRequest,
   probeStartRequest,
   readRequest,
+  reconnectHoldRequest,
+  recentRequest,
   renameRequest,
   saveRequest,
   serverRequest,
@@ -31,7 +35,7 @@ import {
   type SaveRequest,
   type State,
 } from '../contract.ts';
-import { connect, disconnect, entryOf, forgetConnection, NOT_DELETED, NOT_SAVED, openShellOf, shellOf, trust } from './connections.ts';
+import { cancelReconnect, connect, disconnect, entryOf, forgetConnection, NOT_DELETED, NOT_SAVED, openShellOf, setReconnectHold, shellOf, trust } from './connections.ts';
 import { messageOf, ServiceError } from './errors.ts';
 import { announceState } from './events.ts';
 import { jumpProblem } from './jump.ts';
@@ -41,6 +45,8 @@ import { createFile, createFolder, listFolder, readRemoteFile, renameItem, saveR
 import { addFolder, listLocal, saveTerminalLog } from './local.ts';
 import { closeProbe, listProbe, startProbe, trustFromProbe } from './probe.ts';
 import { projectOf } from './project.ts';
+import { collectOverview } from './overview.ts';
+import { rememberRecent, setBookmark } from './places.ts';
 import { canSaveSecrets, clearSecret, storeSecret } from './secrets.ts';
 import { readHosts } from './ssh-config.ts';
 import { changeServers, isSameTarget, readServers } from './store.ts';
@@ -113,11 +119,23 @@ const saveServer = (request: SaveRequest) =>
     // The panel makes the id, so a save repeated after a lost answer does not add a second server.
     await changeServers((latest) => {
       const before = latest.find((server) => server.id === id);
-      const saved = { ...fields, name, project, hasSecret, secretRevision, trust: tested ?? ((!hasMoved && before?.trust) || null) };
+      const saved = {
+        ...fields,
+        name,
+        project,
+        hasSecret,
+        secretRevision,
+        trust: tested ?? ((!hasMoved && before?.trust) || null),
+        bookmarks: before?.bookmarks ?? [],
+        recents: before?.recents ?? [],
+      };
       return before ? latest.map((server) => (server === before ? saved : server)) : [...latest, saved];
     });
     // An open attempt or question is about the old values. A session stays, and so does the output of an ended one.
-    if (isAttemptOther && !['connected', 'ended'].includes(entryOf(id).connection.status)) disconnect(id);
+    if (isAttemptOther) {
+      cancelReconnect(id);
+      if (!['connected', 'ended'].includes(entryOf(id).connection.status)) disconnect(id);
+    }
     announceState();
     return { warning };
   });
@@ -167,6 +185,13 @@ const routes = new Map<string, (body: unknown, query: URLSearchParams) => unknow
     return trust(id, fingerprint);
   }],
   ['/disconnect', (body) => disconnect(serverRequest.parse(body).id)],
+  ['/reconnect/hold', (body) => {
+    const { id, isHeld } = reconnectHoldRequest.parse(body);
+    setReconnectHold(id, isHeld);
+  }],
+  ['/paths/bookmark', (body) => setBookmark(bookmarkRequest.parse(body))],
+  ['/paths/recent', (body) => rememberRecent(recentRequest.parse(body))],
+  ['/overview', (body) => collectOverview(overviewRequest.parse(body).id)],
   ['/files/list', (body) => listFolder(filesRequest.parse(body))],
   ['/files/read', (body) => readRemoteFile(filesRequest.parse(body))],
   ['/files/save', (body, query) => {

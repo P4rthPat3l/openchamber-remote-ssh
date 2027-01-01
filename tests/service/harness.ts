@@ -237,6 +237,7 @@ export async function startProxy(target: number) {
   const sockets = new Set<Socket>();
   let gate: { from: 'service' | 'server'; left: number; reached: () => void } | null = null;
   let held: (() => void)[] = [];
+  let isBlocked = false;
   const forward = (from: 'service' | 'server', source: Socket, sink: Socket) => {
     sockets.add(source);
     source.on('data', (data) => {
@@ -257,6 +258,10 @@ export async function startProxy(target: number) {
   };
   const port = await freePort();
   const server = createServer((service) => {
+    if (isBlocked) {
+      service.destroy();
+      return;
+    }
     const upstream = openSocket(target, '127.0.0.1');
     forward('service', service, upstream);
     forward('server', upstream, service);
@@ -264,6 +269,13 @@ export async function startProxy(target: number) {
   await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
   return {
     port,
+    /** New connections are closed at once while blocked. */
+    block: () => {
+      isBlocked = true;
+    },
+    allow: () => {
+      isBlocked = false;
+    },
     /** Lets `bytes` more through from one side. Settles when the next ones are held back. */
     hold: (from: 'service' | 'server', bytes: number) =>
       new Promise<void>((reached) => {
@@ -339,9 +351,13 @@ export async function startService(dataFolder = temporaryFolder(), { smallDisk, 
     port: 0,
     hostname: '127.0.0.1',
     async fetch(request) {
-      const body = (await request.json()) as { input: { topic: 'changed'; data: ChangedEvent } | { topic: 'warning'; data: string } };
-      if (body.input.topic === 'warning') warnings.push(body.input.data);
-      else for (const listener of listeners) listener(body.input.data);
+      try {
+        const body = (await request.json()) as { input: { topic: 'changed'; data: ChangedEvent } | { topic: 'warning'; data: string } };
+        if (body.input.topic === 'warning') warnings.push(body.input.data);
+        else for (const listener of listeners) listener(body.input.data);
+      } catch {
+        // A service stopped while its event was in flight.
+      }
       return Response.json({ ok: true, result: { delivered: true } });
     },
   });

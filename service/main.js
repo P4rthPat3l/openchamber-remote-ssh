@@ -24730,6 +24730,9 @@ function date2(params) {
 var id = string2().regex(/^[\w-]{1,64}$/);
 var line = string2().trim().max(1000).regex(/^\P{Cc}*$/u, "Remove the line breaks and control characters.");
 var size = { cols: number2().int().min(1).max(1000), rows: number2().int().min(1).max(1000) };
+var remotePath = string2().min(1).max(4096).startsWith("/");
+var bookmarkKinds = ["folder", "file"];
+var bookmarkSchema = object({ path: remotePath, kind: _enum(bookmarkKinds) });
 var serverFields = {
   id,
   name: line,
@@ -24798,6 +24801,10 @@ var downloadRequest = object({ id, path: string2(), folder: string2().startsWith
 var transferRequest = object({ id });
 var keyRequest = object({ path: line });
 var trustRequest = object({ id, fingerprint: string2() });
+var bookmarkRequest = object({ id, path: remotePath, kind: _enum(bookmarkKinds), isOn: boolean2() });
+var recentRequest = object({ id, path: remotePath });
+var overviewRequest = object({ id });
+var reconnectHoldRequest = object({ id, isHeld: boolean2() });
 var readRequest = object({ id, shell: id, after: number2().int().min(0) });
 var inputRequest = object({ id, shell: id, viewer: id, ...size, data: string2() });
 var sizeRequest = object({ id, shell: id, viewer: id, ...size, isFocused: boolean2() });
@@ -24810,7 +24817,9 @@ var storeSchema = object({
     hasSecret: boolean2().default(false),
     secretRevision: number2().int().min(0).default(0),
     project: string2().nullable(),
-    trust: object({ type: string2(), fingerprint: string2(), at: number2() }).nullable()
+    trust: object({ type: string2(), fingerprint: string2(), at: number2() }).nullable(),
+    bookmarks: array(bookmarkSchema).max(100).default([]),
+    recents: array(remotePath).max(8).default([])
   }))
 });
 var jumpInfoOf = (server) => ({
@@ -24826,6 +24835,13 @@ var jumpInfoOf = (server) => ({
   jumpId: server.jumpId
 });
 var jumpIdentityOf = (jump) => JSON.stringify([jump.id, jump.host, jump.port, jump.user, jump.auth, jump.keyPath, jump.trust?.fingerprint ?? null]);
+var panelTabs = ["terminal", "files", "overview"];
+var savedSessionSchema = object({
+  serverId: id,
+  tab: _enum(panelTabs),
+  folder: string2().max(4096),
+  wantsConnection: boolean2()
+});
 
 // src/service/connections.ts
 var import_ssh24 = __toESM(require_lib2(), 1);
@@ -26109,10 +26125,24 @@ function entryOf(id) {
     jumpTypedIdentity: null,
     challenge: null,
     jumpPromptIdentity: null,
-    networkTimer: null
+    networkTimer: null,
+    reconnectWanted: false,
+    reconnectAt: null,
+    reconnectAttempt: 0,
+    reconnectTimer: null,
+    reconnectHold: false
   };
   entries.set(id, entry);
   return entry;
+}
+function clearReconnect(entry) {
+  if (entry.reconnectTimer) {
+    clearTimeout(entry.reconnectTimer);
+    entry.reconnectTimer = null;
+  }
+  entry.reconnectWanted = false;
+  entry.reconnectAt = null;
+  entry.reconnectAttempt = 0;
 }
 function settle2(entry, connection) {
   const { client, agent, jumpClient, jumpChannel, jumpAgent } = entry;
@@ -26128,6 +26158,10 @@ function settle2(entry, connection) {
   if (entry.networkTimer) {
     clearTimeout(entry.networkTimer);
     entry.networkTimer = null;
+  }
+  if (entry.reconnectTimer) {
+    clearTimeout(entry.reconnectTimer);
+    entry.reconnectTimer = null;
   }
   entry.closing.abort();
   client?.end();
@@ -26155,6 +26189,37 @@ function settle2(entry, connection) {
   entry.connection = next;
   announceState();
 }
+function scheduleReconnect(id) {
+  const entry = entryOf(id);
+  if (entry.reconnectTimer)
+    return;
+  const at = entry.reconnectAt ?? Date.now();
+  entry.reconnectAt = at;
+  if (entry.reconnectHold) {
+    if (entry.connection.status === "reconnecting" || entry.connection.status === "connecting" && entry.connection.isReconnecting || entry.connection.status === "failed") {
+      entry.connection = { status: "ended", reason: "lost", at };
+      announceState();
+    }
+    return;
+  }
+  const attempt = entry.reconnectAttempt + 1;
+  entry.reconnectAttempt = attempt;
+  entry.connection = { status: "reconnecting", at, attempt };
+  announceState();
+  const delay = Math.min(30000, 1000 * 2 ** Math.min(attempt - 1, 5));
+  entry.reconnectTimer = setTimeout(() => {
+    entry.reconnectTimer = null;
+    const latest = entryOf(id);
+    if (!latest.reconnectWanted || latest.reconnectHold || latest.connection.status !== "reconnecting")
+      return;
+    try {
+      startAttempt(id, true);
+    } catch (error) {
+      clearReconnect(latest);
+      settle2(latest, { status: "failed", title: "Could not reconnect", message: messageOf(error) });
+    }
+  }, delay);
+}
 function connect(id, typed, challenge = null) {
   const entry = entryOf(id);
   const currentPrompt = entry.connection.status === "secret" ? entry.connection : null;
@@ -26166,6 +26231,7 @@ function connect(id, typed, challenge = null) {
   }
   if (entry.attempt !== null)
     return;
+  clearReconnect(entry);
   const server = findServer(id);
   const prompt = currentPrompt;
   if (typed !== null) {
@@ -26192,11 +26258,17 @@ function connect(id, typed, challenge = null) {
   }
   startAttempt(id);
 }
-function startAttempt(id) {
+function startAttempt(id, isReconnect = false) {
   const server = findServer(id);
   const entry = entryOf(id);
   if (entry.attempt !== null)
     return;
+  if (!isReconnect)
+    clearReconnect(entry);
+  if (entry.reconnectTimer) {
+    clearTimeout(entry.reconnectTimer);
+    entry.reconnectTimer = null;
+  }
   const attempt = Symbol();
   entry.attempt = attempt;
   entry.client = null;
@@ -26205,19 +26277,31 @@ function startAttempt(id) {
   entry.jumpChannel = null;
   entry.jumpAgent = null;
   entry.closing = new AbortController;
-  entry.shell = null;
+  if (!isReconnect)
+    entry.shell = null;
   entry.challenge = null;
   entry.jumpPromptIdentity = null;
-  entry.connection = { status: "connecting" };
+  entry.connection = isReconnect ? { status: "connecting", isReconnecting: true } : { status: "connecting" };
   announceState();
   const isCurrent = () => entry.attempt === attempt;
-  const stop = (connection) => {
+  const stop = (connection, keepShell = false) => {
     if (!isCurrent())
       return;
+    if (isReconnect && !keepShell) {
+      entry.shell = null;
+      clearReconnect(entry);
+    }
     settle2(entry, connection);
   };
-  const fail = (title, message) => stop({ status: "failed", title, message });
-  const failPair = ([title, message]) => fail(title, message);
+  const fail = (title, message, isRetriable = false) => {
+    if (isReconnect && isRetriable) {
+      stop({ status: "failed", title, message }, true);
+      scheduleReconnect(id);
+      return;
+    }
+    stop({ status: "failed", title, message });
+  };
+  const failPair = ([title, message], isRetriable = false) => fail(title, message, isRetriable);
   const clearTimer = () => {
     if (entry.networkTimer) {
       clearTimeout(entry.networkTimer);
@@ -26259,7 +26343,12 @@ function startAttempt(id) {
     if (!isCurrent() || !jumpSnapshot)
       return;
     if (entry.connection.status === "connected") {
-      stop({ status: "ended", reason: "lost", at: Date.now() });
+      const at = Date.now();
+      entry.reconnectWanted = true;
+      entry.reconnectAt = at;
+      entry.reconnectAttempt = 0;
+      stop({ status: "ended", reason: "lost", at }, true);
+      scheduleReconnect(id);
       return;
     }
     if (isMismatch) {
@@ -26267,7 +26356,7 @@ function startAttempt(id) {
       return;
     }
     if (phase === "shell") {
-      failPair(jumpClosedBeforeTerminal(jumpSnapshot));
+      failPair(jumpClosedBeforeTerminal(jumpSnapshot), true);
       return;
     }
     if (error?.level === "agent") {
@@ -26275,32 +26364,37 @@ function startAttempt(id) {
       return;
     }
     if (error)
-      failPair(jumpUnreachable(error, jumpSnapshot));
+      failPair(jumpUnreachable(error, jumpSnapshot), true);
     else
-      failPair(jumpClosed(jumpSnapshot));
+      failPair(jumpClosed(jumpSnapshot), true);
   };
   const targetGone = (error) => {
     if (!isCurrent())
       return;
     if (entry.connection.status === "connected") {
-      stop({ status: "ended", reason: "lost", at: Date.now() });
+      const at = Date.now();
+      entry.reconnectWanted = true;
+      entry.reconnectAt = at;
+      entry.reconnectAttempt = 0;
+      stop({ status: "ended", reason: "lost", at }, true);
+      scheduleReconnect(id);
       return;
     }
     if (phase === "shell") {
-      fail("Could not open a terminal", `${server.host} did not start a terminal for the user ${server.user}. ${messageOf(error ?? new Error("The server closed the connection."))}`);
+      fail("Could not open a terminal", `${server.host} did not start a terminal for the user ${server.user}. ${messageOf(error ?? new Error("The server closed the connection."))}`, true);
       return;
     }
-    failPair(explain(error ?? new Error("The server closed the connection."), server));
+    failPair(explain(error ?? new Error("The server closed the connection."), server), true);
   };
   const failTimeout = () => {
     if (!isCurrent())
       return;
     if (phase === "shell") {
-      fail("Could not open a terminal", `${server.host} did not start a terminal in time.`);
+      fail("Could not open a terminal", `${server.host} did not start a terminal in time.`, true);
     } else if ((phase === "jump" || phase === "channel") && jumpSnapshot) {
-      failPair(jumpTimedOut(jumpSnapshot));
+      failPair(jumpTimedOut(jumpSnapshot), true);
     } else {
-      fail("Could not reach the server", `${server.host} did not answer on port ${server.port}. Check the address, your network and any VPN.`);
+      fail("Could not reach the server", `${server.host} did not answer on port ${server.port}. Check the address, your network and any VPN.`, true);
     }
   };
   (async () => {
@@ -26492,7 +26586,16 @@ function startAttempt(id) {
           shell.channel.on("close", () => {
             if (!isCurrent())
               return;
-            stop({ status: "ended", reason: hasExited ? "exit" : "lost", at: Date.now() });
+            const at = Date.now();
+            if (hasExited) {
+              stop({ status: "ended", reason: "exit", at }, true);
+              return;
+            }
+            entry.reconnectWanted = true;
+            entry.reconnectAt = at;
+            entry.reconnectAttempt = 0;
+            stop({ status: "ended", reason: "lost", at }, true);
+            scheduleReconnect(id);
           });
           entry.shell = shell;
           clearTimer();
@@ -26502,6 +26605,7 @@ function startAttempt(id) {
           entry.typedRevision = null;
           entry.jumpTyped = null;
           entry.jumpTypedIdentity = null;
+          clearReconnect(entry);
           entry.connection = { status: "connected" };
           announceState();
           if (savedTyped && savedRevision !== null)
@@ -26509,7 +26613,7 @@ function startAttempt(id) {
         } catch (error) {
           if (!isCurrent())
             return;
-          fail("Could not open a terminal", `${server.host} did not start a terminal for the user ${server.user}. ${messageOf(error)}`);
+          fail("Could not open a terminal", `${server.host} did not start a terminal for the user ${server.user}. ${messageOf(error)}`, true);
         }
       });
       const options = {
@@ -26587,7 +26691,10 @@ function startAttempt(id) {
     phase = "target";
     const client = new import_ssh24.Client;
     attachTarget(client);
-  })().catch((error) => fail(...explain(error, server)));
+  })().catch((error) => fail(...explain(error, server), isNetworkError(error)));
+}
+function isNetworkError(error) {
+  return error.level === "client-timeout" || error.level === "client-socket" || ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "EHOSTUNREACH", "ETIMEDOUT", "ECONNRESET", "EPIPE"].includes(error.code ?? "") || /before handshake|closed the connection|no response|socket/i.test(error.message);
 }
 async function keepTyped(server, typed, revision) {
   let warning = null;
@@ -26688,12 +26795,45 @@ async function trust(id, fingerprint) {
 }
 function disconnect(id) {
   const entry = entryOf(id);
+  clearReconnect(entry);
+  entry.reconnectHold = false;
   settle2(entry, { status: "idle" });
   entry.shell = null;
 }
 function forgetConnection(id) {
   disconnect(id);
   entries.delete(id);
+}
+function cancelReconnect(id) {
+  clearReconnect(entryOf(id));
+}
+function setReconnectHold(id, isHeld) {
+  findServer(id);
+  const entry = entryOf(id);
+  if (entry.reconnectHold === isHeld)
+    return;
+  entry.reconnectHold = isHeld;
+  if (isHeld) {
+    if (entry.reconnectTimer) {
+      clearTimeout(entry.reconnectTimer);
+      entry.reconnectTimer = null;
+    }
+    if (!entry.reconnectWanted)
+      return;
+    const at = entry.reconnectAt ?? Date.now();
+    if (entry.connection.status === "reconnecting" || entry.connection.status === "failed") {
+      entry.connection = { status: "ended", reason: "lost", at };
+      announceState();
+      return;
+    }
+    if (entry.connection.status === "connecting" && entry.connection.isReconnecting) {
+      settle2(entry, { status: "ended", reason: "lost", at });
+      return;
+    }
+    return;
+  }
+  if (entry.reconnectWanted && entry.connection.status === "ended" && entry.connection.reason === "lost" && entry.attempt === null)
+    scheduleReconnect(id);
 }
 function shellOf(id, shellId) {
   const { shell } = entryOf(id);
@@ -27726,6 +27866,246 @@ function projectOf(directory) {
   return known;
 }
 
+// src/service/overview.ts
+var TIMEOUT = 8000;
+var SCRIPT = [
+  "echo __RS_OS__",
+  "uname -sr 2>/dev/null",
+  "echo __RS_UPTIME__",
+  "cat /proc/uptime 2>/dev/null",
+  "echo __RS_LOAD__",
+  "cat /proc/loadavg 2>/dev/null",
+  "echo __RS_MEM__",
+  "cat /proc/meminfo 2>/dev/null",
+  "echo __RS_DF__",
+  "df -Pk 2>/dev/null",
+  "if [ -r /proc/net/tcp ] || [ -r /proc/net/tcp6 ]; then echo __RS_TCP__; cat /proc/net/tcp 2>/dev/null; echo __RS_TCP6__; cat /proc/net/tcp6 2>/dev/null; fi",
+  "if command -v who >/dev/null 2>&1; then echo __RS_WHO__; who 2>/dev/null; fi"
+].join("; ");
+var COMMAND = `env LC_ALL=C sh -c '${SCRIPT}'`;
+var MARKERS = /^__RS_(OS|UPTIME|LOAD|MEM|DF|TCP|TCP6|WHO)__$/;
+async function collectOverview(id) {
+  const server = findServer(id);
+  const entry = entryOf(id);
+  const client = entry.client;
+  if (entry.connection.status !== "connected" || !client)
+    throw new ServiceError("STALE", `Connect to ${server.name} first.`);
+  return parseOverview(await run(client, server.host));
+}
+function run(client, host) {
+  return new Promise((resolve, reject) => {
+    let isSettled = false;
+    let channel;
+    let output = "";
+    let timer;
+    const finish = (error) => {
+      if (isSettled)
+        return;
+      isSettled = true;
+      clearTimeout(timer);
+      if (error)
+        reject(error instanceof ServiceError ? error : new ServiceError("FAILED", `Could not read the overview from ${host}. ${messageOf(error)}`));
+      else
+        resolve(output);
+    };
+    timer = setTimeout(() => {
+      if (isSettled)
+        return;
+      isSettled = true;
+      channel?.close();
+      reject(new ServiceError("TIMEOUT", `${host} did not answer in time.`));
+    }, TIMEOUT);
+    try {
+      client.exec(COMMAND, (error, stream) => {
+        channel = stream;
+        if (isSettled)
+          return stream?.close();
+        if (error)
+          return finish(error);
+        stream.on("data", (data) => {
+          output += data.toString("utf8");
+          if (output.length > 300000)
+            output = output.slice(0, 300000);
+        });
+        stream.stderr.on("data", () => {});
+        stream.on("error", (streamError) => finish(streamError));
+        stream.on("close", () => finish());
+      });
+    } catch (error) {
+      finish(error);
+    }
+  });
+}
+function parseOverview(output) {
+  const sections = new Map;
+  let current = null;
+  for (const line of output.split(`
+`)) {
+    const marker = line.trim().match(MARKERS);
+    if (marker?.[1]) {
+      current = marker[1];
+      sections.set(current, "");
+    } else if (current) {
+      sections.set(current, `${sections.get(current) ?? ""}${line}
+`);
+    }
+  }
+  if (sections.size === 0)
+    throw new ServiceError("FAILED", "This server did not report its overview. It needs a POSIX shell and readable /proc files.");
+  const os = (sections.get("OS") ?? "").trim().split(`
+`)[0]?.trim() || null;
+  const uptime = Number.parseFloat((sections.get("UPTIME") ?? "").trim().split(/\s+/)[0] ?? "");
+  const load = (sections.get("LOAD") ?? "").trim().split(/\s+/).slice(0, 3).map(Number);
+  const loadAverage = load.length === 3 && load.every(Number.isFinite) ? load : null;
+  const hasPorts = sections.has("TCP") || sections.has("TCP6");
+  return {
+    os,
+    uptimeSeconds: Number.isFinite(uptime) && uptime >= 0 ? uptime : null,
+    loadAverage,
+    memory: parseMemory(sections.get("MEM") ?? ""),
+    disks: parseDisks(sections.get("DF") ?? ""),
+    listeningPorts: hasPorts ? parsePorts(`${sections.get("TCP") ?? ""}
+${sections.get("TCP6") ?? ""}`) : null,
+    users: sections.has("WHO") ? parseUsers(sections.get("WHO") ?? "") : null,
+    collectedAt: Date.now()
+  };
+}
+function parseMemory(text) {
+  const values = new Map;
+  for (const line of text.split(`
+`)) {
+    const match = line.match(/^([^:]+):\s+(\d+)\s+kB\b/);
+    if (match?.[1] && match[2])
+      values.set(match[1], Number(match[2]));
+  }
+  const total = values.get("MemTotal");
+  if (!total || total <= 0)
+    return null;
+  const available = values.get("MemAvailable") ?? (values.get("MemFree") ?? 0) + (values.get("Buffers") ?? 0) + (values.get("Cached") ?? 0);
+  const used = Math.max(0, total - available);
+  return { used: used * 1024, total: total * 1024 };
+}
+function parseDisks(text) {
+  const disks = [];
+  const mounts = new Set;
+  const pseudo = new Set(["tmpfs", "devtmpfs", "shm", "none", "udev", "proc", "sysfs", "cgroup", "cgroup2"]);
+  for (const line of text.split(`
+`).slice(1)) {
+    const trimmed = line.trim();
+    if (!trimmed)
+      continue;
+    const parts = trimmed.split(/\s+/);
+    if (parts.length < 6)
+      continue;
+    const [filesystem = "", totalText = "", usedText = ""] = parts;
+    const mount = parts.slice(5).join(" ");
+    const totalKb = Number(totalText);
+    const usedKb = Number(usedText);
+    if (!Number.isFinite(totalKb) || !Number.isFinite(usedKb) || totalKb <= 0)
+      continue;
+    if (pseudo.has(filesystem) && mount !== "/" || mounts.has(mount))
+      continue;
+    if (["/proc", "/sys", "/dev", "/run"].some((prefix) => mount === prefix || mount.startsWith(`${prefix}/`)))
+      continue;
+    if (["/etc/resolv.conf", "/etc/hostname", "/etc/hosts"].includes(mount))
+      continue;
+    mounts.add(mount);
+    disks.push({ mount, filesystem, used: usedKb * 1024, total: totalKb * 1024 });
+  }
+  return disks.toSorted((one, other) => Number(other.mount === "/") - Number(one.mount === "/") || one.mount.localeCompare(other.mount)).slice(0, 12);
+}
+function parsePorts(text) {
+  const ports = new Set;
+  for (const line of text.split(`
+`).slice(1)) {
+    const columns = line.trim().split(/\s+/);
+    if (columns.length < 4 || columns[3] !== "0A")
+      continue;
+    const local = columns[1];
+    if (!local)
+      continue;
+    const colon = local.lastIndexOf(":");
+    if (colon < 0)
+      continue;
+    const port = Number.parseInt(local.slice(colon + 1), 16);
+    if (Number.isInteger(port) && port >= 1 && port <= 65535)
+      ports.add(port);
+  }
+  return [...ports].toSorted((one, other) => one - other);
+}
+function parseUsers(text) {
+  const users = [];
+  const seen = new Set;
+  for (const line of text.split(`
+`)) {
+    const trimmed = line.trim();
+    if (!trimmed)
+      continue;
+    const columns = trimmed.split(/\s+/);
+    const name = columns[0];
+    const terminal = columns[1] ?? "";
+    if (!name)
+      continue;
+    const key = `${name}\x00${terminal}`;
+    if (seen.has(key))
+      continue;
+    seen.add(key);
+    users.push({ name, terminal });
+    if (users.length >= 20)
+      break;
+  }
+  return users;
+}
+
+// src/service/places.ts
+var MAX_BOOKMARKS = 100;
+var MAX_RECENTS = 8;
+async function setBookmark({ id, path, kind, isOn }) {
+  const server = findServer(id);
+  const found = server.bookmarks.find((bookmark) => bookmark.path === path);
+  if (isOn ? found?.kind === kind : !found)
+    return;
+  if (isOn && !found && server.bookmarks.length >= MAX_BOOKMARKS) {
+    throw new ServiceError("CONFLICT", `You can bookmark up to ${MAX_BOOKMARKS} paths on a server.`);
+  }
+  let isChanged = false;
+  await changeServers((servers) => servers.map((candidate) => {
+    if (candidate.id !== id)
+      return candidate;
+    const current = candidate.bookmarks.find((bookmark) => bookmark.path === path);
+    if (isOn) {
+      if (current?.kind === kind)
+        return candidate;
+      isChanged = true;
+      if (current)
+        return { ...candidate, bookmarks: candidate.bookmarks.map((bookmark) => bookmark.path === path ? { path, kind } : bookmark) };
+      if (candidate.bookmarks.length >= MAX_BOOKMARKS)
+        throw new ServiceError("CONFLICT", `You can bookmark up to ${MAX_BOOKMARKS} paths on a server.`);
+      return { ...candidate, bookmarks: [...candidate.bookmarks, { path, kind }] };
+    }
+    if (!current)
+      return candidate;
+    isChanged = true;
+    return { ...candidate, bookmarks: candidate.bookmarks.filter((bookmark) => bookmark.path !== path) };
+  }));
+  if (isChanged)
+    announceState();
+}
+async function rememberRecent({ id, path }) {
+  const server = findServer(id);
+  if (server.recents[0] === path)
+    return;
+  let isChanged = false;
+  await changeServers((servers) => servers.map((candidate) => {
+    if (candidate.id !== id || candidate.recents[0] === path)
+      return candidate;
+    isChanged = true;
+    return { ...candidate, recents: [path, ...candidate.recents.filter((recent) => recent !== path)].slice(0, MAX_RECENTS) };
+  }));
+  if (isChanged)
+    announceState();
+}
+
 // src/service/transfers.ts
 import { randomBytes as randomBytes3 } from "node:crypto";
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -27903,7 +28283,7 @@ function retryTransfer(id) {
     return;
   requireConnection(job.transfer.serverId);
   Object.assign(job.transfer, { status: "running", message: "" });
-  run(job);
+  run2(job);
   announceState();
 }
 function fail(current, controller, message) {
@@ -27958,7 +28338,7 @@ function startUpload({ id, folder, files, replace }) {
   job = upload;
   if (upload.files.every(isStaged))
     clearTimeout(upload.idle);
-  run(upload);
+  run2(upload);
   announceState();
   return { transfer: transfer.id };
 }
@@ -28026,7 +28406,7 @@ async function startDownload({ id, path, folder, isReplacing }) {
   const transfer = { ...newTransfer(server), kind: "download", folder: shortenHome(folder), name, count: 1, total: stats.size };
   const mode = stats.mode & 511 | 384;
   job = { kind: "download", transfer, controller: new AbortController, isRefused: false, path, folder, replaced: existing && versionOf(existing), mode };
-  run(job);
+  run2(job);
   announceState();
   return { transfer: transfer.id };
 }
@@ -28037,11 +28417,11 @@ function startDelete({ id, folder, name, kind }) {
   discard();
   const transfer = { ...newTransfer(server), kind: "delete", folder, name, count: 1, total: 0 };
   job = { kind: "delete", transfer, controller: new AbortController, isRefused: false, itemKind: kind };
-  run(job);
+  run2(job);
   announceState();
   return { transfer: transfer.id };
 }
-async function run(current) {
+async function run2(current) {
   const controller = new AbortController;
   current.controller = controller;
   const { signal } = controller;
@@ -28352,11 +28732,23 @@ var saveServer = (request) => lockedChange(async () => {
   const secretRevision = (old?.secretRevision ?? 0) + (isSecretDecision ? 1 : 0);
   await changeServers((latest) => {
     const before = latest.find((server) => server.id === id);
-    const saved = { ...fields, name, project, hasSecret, secretRevision, trust: tested ?? (!hasMoved && before?.trust || null) };
+    const saved = {
+      ...fields,
+      name,
+      project,
+      hasSecret,
+      secretRevision,
+      trust: tested ?? (!hasMoved && before?.trust || null),
+      bookmarks: before?.bookmarks ?? [],
+      recents: before?.recents ?? []
+    };
     return before ? latest.map((server) => server === before ? saved : server) : [...latest, saved];
   });
-  if (isAttemptOther && !["connected", "ended"].includes(entryOf(id).connection.status))
-    disconnect(id);
+  if (isAttemptOther) {
+    cancelReconnect(id);
+    if (!["connected", "ended"].includes(entryOf(id).connection.status))
+      disconnect(id);
+  }
   announceState();
   return { warning };
 });
@@ -28401,6 +28793,13 @@ var routes = new Map([
     return trust(id, fingerprint);
   }],
   ["/disconnect", (body) => disconnect(serverRequest.parse(body).id)],
+  ["/reconnect/hold", (body) => {
+    const { id, isHeld } = reconnectHoldRequest.parse(body);
+    setReconnectHold(id, isHeld);
+  }],
+  ["/paths/bookmark", (body) => setBookmark(bookmarkRequest.parse(body))],
+  ["/paths/recent", (body) => rememberRecent(recentRequest.parse(body))],
+  ["/overview", (body) => collectOverview(overviewRequest.parse(body).id)],
   ["/files/list", (body) => listFolder(filesRequest.parse(body))],
   ["/files/read", (body) => readRemoteFile(filesRequest.parse(body))],
   ["/files/save", (body, query) => {

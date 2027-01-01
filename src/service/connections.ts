@@ -73,6 +73,13 @@ export type Entry = {
   challenge: string | null;
   jumpPromptIdentity: string | null;
   networkTimer: NodeJS.Timeout | null;
+  /** Automatic reconnect after a lost connection. */
+  reconnectWanted: boolean;
+  reconnectAt: number | null;
+  reconnectAttempt: number;
+  reconnectTimer: NodeJS.Timeout | null;
+  /** The panel has an unsaved file for this server, so automatic reconnecting waits. */
+  reconnectHold: boolean;
 };
 
 const entries = new Map<string, Entry>();
@@ -97,9 +104,24 @@ export function entryOf(id: string): Entry {
     challenge: null,
     jumpPromptIdentity: null,
     networkTimer: null,
+    reconnectWanted: false,
+    reconnectAt: null,
+    reconnectAttempt: 0,
+    reconnectTimer: null,
+    reconnectHold: false,
   };
   entries.set(id, entry);
   return entry;
+}
+
+function clearReconnect(entry: Entry) {
+  if (entry.reconnectTimer) {
+    clearTimeout(entry.reconnectTimer);
+    entry.reconnectTimer = null;
+  }
+  entry.reconnectWanted = false;
+  entry.reconnectAt = null;
+  entry.reconnectAttempt = 0;
 }
 
 function settle(entry: Entry, connection: ConnectionUpdate) {
@@ -117,6 +139,10 @@ function settle(entry: Entry, connection: ConnectionUpdate) {
   if (entry.networkTimer) {
     clearTimeout(entry.networkTimer);
     entry.networkTimer = null;
+  }
+  if (entry.reconnectTimer) {
+    clearTimeout(entry.reconnectTimer);
+    entry.reconnectTimer = null;
   }
   entry.closing.abort();
   client?.end();
@@ -145,6 +171,36 @@ function settle(entry: Entry, connection: ConnectionUpdate) {
   announceState();
 }
 
+function scheduleReconnect(id: string) {
+  const entry = entryOf(id);
+  if (entry.reconnectTimer) return;
+  const at = entry.reconnectAt ?? Date.now();
+  entry.reconnectAt = at;
+  if (entry.reconnectHold) {
+    if (entry.connection.status === 'reconnecting' || (entry.connection.status === 'connecting' && entry.connection.isReconnecting) || entry.connection.status === 'failed') {
+      entry.connection = { status: 'ended', reason: 'lost', at };
+      announceState();
+    }
+    return;
+  }
+  const attempt = entry.reconnectAttempt + 1;
+  entry.reconnectAttempt = attempt;
+  entry.connection = { status: 'reconnecting', at, attempt };
+  announceState();
+  const delay = Math.min(30_000, 1000 * 2 ** Math.min(attempt - 1, 5));
+  entry.reconnectTimer = setTimeout(() => {
+    entry.reconnectTimer = null;
+    const latest = entryOf(id);
+    if (!latest.reconnectWanted || latest.reconnectHold || latest.connection.status !== 'reconnecting') return;
+    try {
+      startAttempt(id, true);
+    } catch (error) {
+      clearReconnect(latest);
+      settle(latest, { status: 'failed', title: 'Could not reconnect', message: messageOf(error) });
+    }
+  }, delay);
+}
+
 type JumpCredential =
   | { auth: 'password'; password: string }
   | { auth: 'key'; key: ParsedKey }
@@ -161,6 +217,7 @@ export function connect(id: string, typed: TypedSecret | null, challenge: string
     throw new ServiceError('STALE', 'This sign-in question has changed. Try again.');
   }
   if (entry.attempt !== null) return;
+  clearReconnect(entry);
   const server = findServer(id);
   const prompt = currentPrompt;
   if (typed !== null) {
@@ -188,10 +245,15 @@ export function connect(id: string, typed: TypedSecret | null, challenge: string
   startAttempt(id);
 }
 
-function startAttempt(id: string) {
+function startAttempt(id: string, isReconnect = false) {
   const server = findServer(id);
   const entry = entryOf(id);
   if (entry.attempt !== null) return;
+  if (!isReconnect) clearReconnect(entry);
+  if (entry.reconnectTimer) {
+    clearTimeout(entry.reconnectTimer);
+    entry.reconnectTimer = null;
+  }
   const attempt = Symbol();
   entry.attempt = attempt;
   entry.client = null;
@@ -200,19 +262,30 @@ function startAttempt(id: string) {
   entry.jumpChannel = null;
   entry.jumpAgent = null;
   entry.closing = new AbortController();
-  entry.shell = null;
+  if (!isReconnect) entry.shell = null;
   entry.challenge = null;
   entry.jumpPromptIdentity = null;
-  entry.connection = { status: 'connecting' };
+  entry.connection = isReconnect ? { status: 'connecting', isReconnecting: true } : { status: 'connecting' };
   announceState();
 
   const isCurrent = () => entry.attempt === attempt;
-  const stop = (connection: ConnectionUpdate) => {
+  const stop = (connection: ConnectionUpdate, keepShell = false) => {
     if (!isCurrent()) return;
+    if (isReconnect && !keepShell) {
+      entry.shell = null;
+      clearReconnect(entry);
+    }
     settle(entry, connection);
   };
-  const fail = (title: string, message: string) => stop({ status: 'failed', title, message });
-  const failPair = ([title, message]: [title: string, message: string]) => fail(title, message);
+  const fail = (title: string, message: string, isRetriable = false) => {
+    if (isReconnect && isRetriable) {
+      stop({ status: 'failed', title, message }, true);
+      scheduleReconnect(id);
+      return;
+    }
+    stop({ status: 'failed', title, message });
+  };
+  const failPair = ([title, message]: [title: string, message: string], isRetriable = false) => fail(title, message, isRetriable);
   const clearTimer = () => {
     if (entry.networkTimer) {
       clearTimeout(entry.networkTimer);
@@ -242,7 +315,12 @@ function startAttempt(id: string) {
   const jumpGone = (error?: Error & { code?: string; level?: string }, isMismatch = false) => {
     if (!isCurrent() || !jumpSnapshot) return;
     if (entry.connection.status === 'connected') {
-      stop({ status: 'ended', reason: 'lost', at: Date.now() });
+      const at = Date.now();
+      entry.reconnectWanted = true;
+      entry.reconnectAt = at;
+      entry.reconnectAttempt = 0;
+      stop({ status: 'ended', reason: 'lost', at }, true);
+      scheduleReconnect(id);
       return;
     }
     if (isMismatch) {
@@ -250,36 +328,45 @@ function startAttempt(id: string) {
       return;
     }
     if (phase === 'shell') {
-      failPair(jumpClosedBeforeTerminal(jumpSnapshot));
+      failPair(jumpClosedBeforeTerminal(jumpSnapshot), true);
       return;
     }
     if (error?.level === 'agent') {
       failPair(jumpAgentFailure(jumpSnapshot));
       return;
     }
-    if (error) failPair(jumpUnreachable(error, jumpSnapshot));
-    else failPair(jumpClosed(jumpSnapshot));
+    if (error) failPair(jumpUnreachable(error, jumpSnapshot), true);
+    else failPair(jumpClosed(jumpSnapshot), true);
   };
   const targetGone = (error?: Error & { code?: string; level?: string }) => {
     if (!isCurrent()) return;
     if (entry.connection.status === 'connected') {
-      stop({ status: 'ended', reason: 'lost', at: Date.now() });
+      const at = Date.now();
+      entry.reconnectWanted = true;
+      entry.reconnectAt = at;
+      entry.reconnectAttempt = 0;
+      stop({ status: 'ended', reason: 'lost', at }, true);
+      scheduleReconnect(id);
       return;
     }
     if (phase === 'shell') {
-      fail('Could not open a terminal', `${server.host} did not start a terminal for the user ${server.user}. ${messageOf(error ?? new Error('The server closed the connection.'))}`);
+      fail(
+        'Could not open a terminal',
+        `${server.host} did not start a terminal for the user ${server.user}. ${messageOf(error ?? new Error('The server closed the connection.'))}`,
+        true,
+      );
       return;
     }
-    failPair(explain(error ?? new Error('The server closed the connection.'), server));
+    failPair(explain(error ?? new Error('The server closed the connection.'), server), true);
   };
   const failTimeout = () => {
     if (!isCurrent()) return;
     if (phase === 'shell') {
-      fail('Could not open a terminal', `${server.host} did not start a terminal in time.`);
+      fail('Could not open a terminal', `${server.host} did not start a terminal in time.`, true);
     } else if ((phase === 'jump' || phase === 'channel') && jumpSnapshot) {
-      failPair(jumpTimedOut(jumpSnapshot));
+      failPair(jumpTimedOut(jumpSnapshot), true);
     } else {
-      fail('Could not reach the server', `${server.host} did not answer on port ${server.port}. Check the address, your network and any VPN.`);
+      fail('Could not reach the server', `${server.host} did not answer on port ${server.port}. Check the address, your network and any VPN.`, true);
     }
   };
 
@@ -443,7 +530,16 @@ function startAttempt(id: string) {
           });
           shell.channel.on('close', () => {
             if (!isCurrent()) return;
-            stop({ status: 'ended', reason: hasExited ? 'exit' : 'lost', at: Date.now() });
+            const at = Date.now();
+            if (hasExited) {
+              stop({ status: 'ended', reason: 'exit', at }, true);
+              return;
+            }
+            entry.reconnectWanted = true;
+            entry.reconnectAt = at;
+            entry.reconnectAttempt = 0;
+            stop({ status: 'ended', reason: 'lost', at }, true);
+            scheduleReconnect(id);
           });
           entry.shell = shell;
           clearTimer();
@@ -453,12 +549,13 @@ function startAttempt(id: string) {
           entry.typedRevision = null;
           entry.jumpTyped = null;
           entry.jumpTypedIdentity = null;
+          clearReconnect(entry);
           entry.connection = { status: 'connected' };
           announceState();
           if (savedTyped && savedRevision !== null) await keepTyped(server, savedTyped, savedRevision).catch(() => warn(NOT_SAVED));
         } catch (error) {
           if (!isCurrent()) return;
-          fail('Could not open a terminal', `${server.host} did not start a terminal for the user ${server.user}. ${messageOf(error)}`);
+          fail('Could not open a terminal', `${server.host} did not start a terminal for the user ${server.user}. ${messageOf(error)}`, true);
         }
       });
       const options = {
@@ -540,7 +637,16 @@ function startAttempt(id: string) {
     phase = 'target';
     const client = new Client();
     attachTarget(client);
-  })().catch((error) => fail(...explain(error, server)));
+  })().catch((error: Error & { code?: string; level?: string }) => fail(...explain(error, server), isNetworkError(error)));
+}
+
+function isNetworkError(error: Error & { code?: string; level?: string }): boolean {
+  return (
+    error.level === 'client-timeout' ||
+    error.level === 'client-socket' ||
+    ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'EHOSTUNREACH', 'ETIMEDOUT', 'ECONNRESET', 'EPIPE'].includes(error.code ?? '') ||
+    /before handshake|closed the connection|no response|socket/i.test(error.message)
+  );
 }
 
 /** Saves what the server accepted, or forgets the old one when Save was unticked. */
@@ -648,6 +754,8 @@ export async function trust(id: string, fingerprint: string): Promise<void> {
 /** Also cancels an attempt or a question, or clears what is left of the last session. */
 export function disconnect(id: string): void {
   const entry = entryOf(id);
+  clearReconnect(entry);
+  entry.reconnectHold = false;
   settle(entry, { status: 'idle' });
   entry.shell = null;
 }
@@ -655,6 +763,38 @@ export function disconnect(id: string): void {
 export function forgetConnection(id: string): void {
   disconnect(id);
   entries.delete(id);
+}
+
+/** Cancels pending automatic reconnect without ending a connected session or clearing a held draft. */
+export function cancelReconnect(id: string): void {
+  clearReconnect(entryOf(id));
+}
+
+/** Holds automatic reconnecting while the panel has an unsaved file for this server. */
+export function setReconnectHold(id: string, isHeld: boolean): void {
+  findServer(id);
+  const entry = entryOf(id);
+  if (entry.reconnectHold === isHeld) return;
+  entry.reconnectHold = isHeld;
+  if (isHeld) {
+    if (entry.reconnectTimer) {
+      clearTimeout(entry.reconnectTimer);
+      entry.reconnectTimer = null;
+    }
+    if (!entry.reconnectWanted) return;
+    const at = entry.reconnectAt ?? Date.now();
+    if (entry.connection.status === 'reconnecting' || entry.connection.status === 'failed') {
+      entry.connection = { status: 'ended', reason: 'lost', at };
+      announceState();
+      return;
+    }
+    if (entry.connection.status === 'connecting' && entry.connection.isReconnecting) {
+      settle(entry, { status: 'ended', reason: 'lost', at });
+      return;
+    }
+    return;
+  }
+  if (entry.reconnectWanted && entry.connection.status === 'ended' && entry.connection.reason === 'lost' && entry.attempt === null) scheduleReconnect(id);
 }
 
 export function shellOf(id: string, shellId: string): Shell {

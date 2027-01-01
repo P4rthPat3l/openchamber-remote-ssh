@@ -6,6 +6,7 @@ type ServiceRequest = { method: 'POST'; path: string; query?: Record<string, str
 
 /** The host calls the panel uses, so the tests can stand in for OpenChamber. */
 export type Host = Pick<HostClient, 'onReady' | 'onDirectory' | 'onServiceEvent' | 'writeClipboard' | 'toast'> & {
+  storage: Pick<HostClient['storage'], 'get' | 'set' | 'delete'>;
   serviceRequest: (request: ServiceRequest) => Promise<{ status: number; body: string }>;
 };
 

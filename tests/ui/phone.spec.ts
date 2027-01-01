@@ -151,6 +151,11 @@ test('the terminal has touch keys, search and fits a 320 px phone', async ({ pag
   await openPhone(page, 'phone');
   const screen = page.getByTestId('terminal').locator('.xterm-rows');
   await expectFits(page, 320);
+  await page.getByTestId('server-tabs-overview').tap();
+  await expect(page.getByTestId('overview')).toBeVisible();
+  await expectFits(page, 320);
+  await page.getByTestId('server-tabs-terminal').tap();
+  await expect(screen).toBeVisible();
 
   for (const id of ['server-back-button', 'server-menu-button', 'terminal-search-open-button', 'terminal-save-button', 'terminal-clear-button', 'terminal-zoom-out-button', 'terminal-zoom-in-button', 'terminal-zoom-reset-button']) {
     expect((await sizeOf(page.getByTestId(id))).height).toBeCloseTo(36, 0);
@@ -218,7 +223,7 @@ test('files browse, read, upload and download panels fit a 320 px phone', async 
   // The folder bar puts its actions on their own row on a phone.
   expect((await sizeOf(path)).height).toBeCloseTo(40, 0);
   expect(await fontSize(path)).toBeGreaterThanOrEqual(16);
-  for (const id of ['files-up-button', 'files-refresh-button', 'files-new-file-button', 'files-new-folder-button', 'files-upload-button']) {
+  for (const id of ['files-up-button', 'files-refresh-button', 'files-bookmark-folder-button', 'files-places-button', 'files-new-file-button', 'files-new-folder-button', 'files-upload-button']) {
     expect((await sizeOf(page.getByTestId(id))).height).toBeCloseTo(36, 0);
   }
   await expectFits(page, 320);

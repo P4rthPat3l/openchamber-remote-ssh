@@ -73,8 +73,37 @@ const mode = params.get('theme') === 'light' ? 'light' : 'dark';
 const directory = params.get('dir');
 window.harness = { clipboard: [], toasts: [] };
 const events = new EventSource('/events');
+const storageFallback = new Map<string, string>();
+const storageKey = (key: string) => `remote-ssh-harness:${key}`;
 
 const host: Host = {
+  storage: {
+    get: async (key) => {
+      let raw: string | null = null;
+      try {
+        raw = localStorage.getItem(storageKey(key));
+      } catch {
+        raw = storageFallback.get(key) ?? null;
+      }
+      return raw === null ? undefined : JSON.parse(raw);
+    },
+    set: async (key, value) => {
+      const raw = JSON.stringify(value);
+      try {
+        localStorage.setItem(storageKey(key), raw);
+      } catch {
+        storageFallback.set(key, raw);
+      }
+    },
+    delete: async (key) => {
+      try {
+        localStorage.removeItem(storageKey(key));
+      } catch {
+        // The in-memory fallback has no browser storage to clear.
+      }
+      storageFallback.delete(key);
+    },
+  },
   onReady: (listener) => {
     listener({ theme: { mode, tokens: themes[mode] }, locale: 'en', directory, session: null, surface: 'panel', connection: { connected: false, account: '' }, settings: {}, item: null });
     return () => {};

@@ -19,6 +19,8 @@ const server = (fields: Partial<Server> = {}): Server => ({
   hasSecret: false,
   secretRevision: 0,
   trust: null,
+  bookmarks: [],
+  recents: [],
   connection: { status: 'idle' },
   shell: null,
   jump: null,

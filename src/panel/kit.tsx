@@ -31,9 +31,23 @@ export function Spinner() {
 }
 
 /** The kit's button takes only a text label, so an icon button borrows its classes to get the same look. */
-export function IconButton(props: TestId & { label: string; title?: string; tabIndex?: number; disabled?: boolean; onClick: (event: MouseEvent<HTMLButtonElement>) => void; children: ReactNode }) {
+export function IconButton(
+  props: TestId & { label: string; title?: string; tabIndex?: number; disabled?: boolean; isPressed?: boolean; onClick: (event: MouseEvent<HTMLButtonElement>) => void; children: ReactNode },
+) {
   return (
-    <button type="button" className="oc-sdk oc-sdk-btn icon-button" data-variant="ghost" data-size="sm" data-testid={props.testId} aria-label={props.label} title={props.title} tabIndex={props.tabIndex} disabled={props.disabled} onClick={props.onClick}>
+    <button
+      type="button"
+      className="oc-sdk oc-sdk-btn icon-button"
+      data-variant="ghost"
+      data-size="sm"
+      data-testid={props.testId}
+      aria-label={props.label}
+      aria-pressed={props.isPressed}
+      title={props.title}
+      tabIndex={props.tabIndex}
+      disabled={props.disabled}
+      onClick={props.onClick}
+    >
       {props.children}
     </button>
   );

@@ -196,19 +196,32 @@ test('the size follows the window last typed in', async () => {
   expect(await service.output('size', shell, /\[[\d ]+\]/)).toContain('[30 120]');
 });
 
-test('a server that stops answering ends the session, and it connects again afterwards', async () => {
+test('a server that stops answering reconnects automatically when it answers again', async () => {
   const other = await startSshd();
   try {
-    await service.open(other, { id: 'frozen' });
+    const firstShell = (await service.open(other, { id: 'frozen' })).shell?.id;
     other.docker('pause');
-    expect((await service.settled('frozen', 'ended', 70_000)).connection).toMatchObject({ reason: 'lost' });
+    const start = Date.now();
+    for (;;) {
+      const { connection, shell } = await service.server('frozen');
+      if (connection.status === 'reconnecting' || (connection.status === 'connecting' && connection.isReconnecting)) {
+        expect(shell?.id).toBe(firstShell);
+        break;
+      }
+      if (Date.now() - start > 70_000) throw new Error('the paused server was not reported as lost');
+      await Bun.sleep(50);
+    }
     other.docker('unpause');
-    await service.connect('frozen');
-    expect((await service.settled('frozen')).connection.status).toBe('connected');
+    for (;;) {
+      const { connection, shell } = await service.server('frozen');
+      if (connection.status === 'connected' && shell?.id !== firstShell) break;
+      if (Date.now() - start > 110_000) throw new Error('the paused server did not reconnect');
+      await Bun.sleep(50);
+    }
   } finally {
     other.stop();
   }
-}, 100_000);
+}, 120_000);
 
 test('connecting can be cancelled, and gives up after 20 seconds', async () => {
   const silent = createServer().listen(0, '127.0.0.1');
@@ -273,11 +286,49 @@ test('servers survive a restart, in a file only the user can read', async () => 
   const folder = temporaryFolder();
   const first = await startService(folder);
   await first.save({ id: 'kept', name: 'shop', keyPath: sshd.keyPath });
+  await first.post('/paths/bookmark', { id: 'kept', path: '/srv/files', kind: 'folder', isOn: true });
+  await first.post('/paths/recent', { id: 'kept', path: '/srv/files' });
   first.stop();
   expect(statSync(join(folder, 'servers.json')).mode & 0o777).toBe(0o600);
   const second = await startService(folder);
-  expect(await second.server('kept')).toMatchObject({ name: 'shop', connection: { status: 'idle' } });
+  expect(await second.server('kept')).toMatchObject({
+    name: 'shop',
+    bookmarks: [{ path: '/srv/files', kind: 'folder' }],
+    recents: ['/srv/files'],
+    connection: { status: 'idle' },
+  });
   second.stop();
+});
+
+test('a server file from before bookmarks and recent folders still opens', async () => {
+  const folder = temporaryFolder();
+  writeFileSync(
+    join(folder, 'servers.json'),
+    JSON.stringify({
+      version: 1,
+      lastFolder: null,
+      servers: [
+        {
+          id: 'old',
+          name: 'old',
+          host: '127.0.0.1',
+          port: sshd.port,
+          user: 'deploy',
+          auth: 'key',
+          keyPath: sshd.keyPath,
+          folder: '',
+          jumpId: null,
+          project: null,
+          hasSecret: false,
+          secretRevision: 0,
+          trust: null,
+        },
+      ],
+    }),
+  );
+  const old = await startService(folder);
+  expect(await old.server('old')).toMatchObject({ name: 'old', bookmarks: [], recents: [], connection: { status: 'idle' } });
+  old.stop();
 });
 
 test('a saved list that cannot be read is reported and never overwritten', async () => {
