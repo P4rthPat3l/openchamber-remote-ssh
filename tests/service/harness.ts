@@ -308,6 +308,7 @@ export async function startFake(serve: ((sftp: SFTPWrapper) => void) | null) {
       const session = accept();
       session.on('pty', (done) => done?.());
       session.on('shell', (done) => void done());
+      session.on('exec', (done) => void done());
       if (serve) session.on('sftp', (done) => serve(done()));
     });
   });

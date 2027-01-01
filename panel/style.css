@@ -646,6 +646,10 @@ button.oc-sdk-btn.icon-button:disabled,
   text-align: left;
 }
 
+#root .places-menu .places-add {
+  width: 100%;
+}
+
 .places-open > svg {
   flex: none;
 }
@@ -1558,8 +1562,7 @@ button.oc-sdk-btn.icon-button:disabled,
   }
 
   .terminal-zoom {
-    min-width: 30px;
-    font-size: 13px;
+    display: none;
   }
 
   .terminal-keys {

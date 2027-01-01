@@ -158,6 +158,7 @@ export function ServerView(props: {
                 host={props.host}
                 serverId={id}
                 serverName={server.name}
+                bookmarks={server.bookmarks}
                 shell={shell}
                 theme={props.theme}
                 isShown={tab === 'terminal'}

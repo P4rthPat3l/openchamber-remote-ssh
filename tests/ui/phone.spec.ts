@@ -161,9 +161,22 @@ test('the terminal has touch keys, search and fits a 320 px phone', async ({ pag
   await page.getByTestId('server-tabs-terminal').tap();
   await expect(screen).toBeVisible();
 
-  for (const id of ['server-back-button', 'server-menu-button', 'terminal-search-open-button', 'terminal-save-button', 'terminal-clear-button', 'terminal-zoom-out-button', 'terminal-zoom-in-button', 'terminal-zoom-reset-button']) {
+  for (const id of ['server-back-button', 'server-menu-button', 'terminal-search-open-button', 'terminal-bookmark-folder-button', 'terminal-places-button', 'terminal-save-button', 'terminal-clear-button', 'terminal-zoom-out-button', 'terminal-zoom-in-button', 'terminal-zoom-reset-button']) {
     expect((await sizeOf(page.getByTestId(id))).height).toBeCloseTo(36, 0);
   }
+  await tap(page, 'terminal-places-button');
+  await expect(page.getByTestId('terminal-places-menu')).toBeVisible();
+  await expect(page.getByTestId('terminal-places-empty')).toHaveText('No bookmarks yet.');
+  await expectFits(page, 320);
+  await tap(page, 'terminal-places-add-button');
+  await expect(page.getByTestId('terminal-bookmark-path')).toBeVisible();
+  await expectFits(page, 320);
+  await dialogInside(page, 'terminal-bookmark-path', 320, 568);
+  const bookmarkPath = page.getByTestId('terminal-bookmark-path-input');
+  expect((await sizeOf(bookmarkPath)).height).toBeCloseTo(40, 0);
+  expect(await fontSize(bookmarkPath)).toBeGreaterThanOrEqual(16);
+  await tap(page, 'terminal-bookmark-path-cancel-button');
+  await expect(page.getByTestId('terminal-bookmark-path')).toBeHidden();
   for (const key of ['escape', 'tab', 'ctrl', 'left', 'up', 'down', 'right']) {
     const button = page.getByTestId(`terminal-key-${key}-button`);
     await expect(button).toBeVisible();

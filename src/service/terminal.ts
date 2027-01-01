@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import type { Client, ClientChannel } from 'ssh2';
 import type { InputRequest, ReadAnswer, ReadRequest, SizeRequest } from '../contract.ts';
+import { CWD_OSC, quoteShellWord } from '../shell.ts';
 
 const KEPT = 1_000_000;
 const MAX_ANSWER = 256_000;
@@ -24,13 +25,25 @@ export type Shell = {
 
 export const endOf = (shell: Shell) => shell.start + shell.text.length;
 
+const bashCwd = String.raw`printf '\033]${CWD_OSC};%s\007' "$PWD"`;
+const fishCwd = String.raw`function __openchamber_cwd --on-variable PWD
+    printf '\033]${CWD_OSC};%s\007' "$PWD"
+end
+__openchamber_cwd`;
+
 /** Opens in the folder through the user's own login shell, and in the home folder when it is gone. */
-function startCommand(folder: string): string | null {
+function startCommand(folder: string): string {
   const path = folder.replace(/^~(\/|$)/, '');
-  if (!path) return null;
-  const target = path.startsWith('/') ? path : `./${path}`;
-  // Quotes and backslashes stand outside the single quotes, because fish reads a backslash inside them as an escape.
-  return `cd '${target.replace(/['\\]/g, "'\\$&'")}' 2>/dev/null; exec "$SHELL" -l`;
+  const target = path ? `cd ${quoteShellWord(path.startsWith('/') ? path : `./${path}`)} 2>/dev/null; ` : '';
+  const integration = [
+    'shell=${SHELL:-/bin/sh}',
+    'case "${shell##*/}" in',
+    `  bash|sh) exec env PROMPT_COMMAND=${quoteShellWord(bashCwd)} "$shell" -l ;;`,
+    `  fish) exec "$shell" -l --init-command=${quoteShellWord(fishCwd)} ;;`,
+    '  *) exec "$shell" -l ;;',
+    'esac',
+  ].join('\n');
+  return `${target}exec sh -c ${quoteShellWord(integration)}`;
 }
 
 export async function openShell(client: Client, folder: string, onOutput: (shell: Shell) => void, signal?: AbortSignal): Promise<Shell> {
@@ -56,8 +69,7 @@ export async function openShell(client: Client, folder: string, onOutput: (shell
       reject(new Error('The connection was cancelled.'));
     };
     signal?.addEventListener('abort', onAbort, { once: true });
-    if (command) client.exec(command, { pty }, done);
-    else client.shell(pty, done);
+    client.exec(command, { pty }, done);
   });
   const shell: Shell = { id: randomUUID(), channel, text: '', start: 0, readTo: 0, readAt: 0, owner: null, cols: pty.cols, rows: pty.rows };
   const decoder = new StringDecoder('utf8');

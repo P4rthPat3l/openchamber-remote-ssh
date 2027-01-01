@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import { expect, firstFiles, open, path, row, show, tab, test } from './fixtures.ts';
+import { expect, firstFiles, open, path, press, row, screen, show, tab, test } from './fixtures.ts';
 
 const fileLine = (page: Page, name: string) => page.locator('.file-line').filter({ has: page.getByText(name, { exact: true }) });
 const bookmark = (page: Page, path: string) =>
@@ -73,6 +73,106 @@ test('recent folders are listed newest first and open from Places', async ({ pag
   await recent(page, '/srv/files').click();
   await expect(path(page)).toHaveValue('/srv/files');
   await expect(row(page, 'notes.txt')).toBeVisible();
+});
+
+test('terminal star bookmarks the current path, and a bookmark jumps with cd', async ({ page }) => {
+  await open(page, 'terminal-places-jump');
+  const star = page.getByTestId('terminal-bookmark-folder-button');
+  await expect(star).toBeEnabled();
+  await expect(star).toHaveAttribute('aria-pressed', 'false');
+  await star.click();
+  await expect(star).toHaveAttribute('aria-pressed', 'true');
+  await page.getByTestId('terminal-places-button').click();
+  const menu = page.getByTestId('terminal-places-menu');
+  await expect(menu).toHaveAttribute('aria-label', 'Bookmarks');
+  const home = menu.locator('[data-testid^="terminal-places-bookmark-"]').filter({ has: page.getByText('/home/deploy', { exact: true }) });
+  await expect(home).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  await page.getByTestId('terminal-input').focus();
+  await page.keyboard.type(`cd "/srv/it's here"`);
+  await page.keyboard.press('Enter');
+  await expect(star).toHaveAttribute('aria-pressed', 'false');
+  await star.click();
+  await expect(star).toHaveAttribute('aria-pressed', 'true');
+  await page.getByTestId('terminal-input').focus();
+  await page.keyboard.type('cd ~');
+  await page.keyboard.press('Enter');
+  await expect(star).toHaveAttribute('aria-pressed', 'true');
+
+  await page.keyboard.type('echo half-$((1+2))');
+  await expect(screen(page)).toContainText('echo half-$((1+2))');
+  await page.getByTestId('terminal-places-button').click();
+  const bookmark = menu.locator('[data-testid^="terminal-places-bookmark-"]').filter({ has: page.getByText("/srv/it's here", { exact: true }) });
+  await expect(bookmark).toBeVisible();
+  await bookmark.click();
+  await expect(menu).toBeHidden();
+  await expect(page.getByTestId('terminal-input')).toBeFocused();
+  await expect(star).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.type('echo now-$PWD');
+  await page.keyboard.press('Enter');
+  await expect(screen(page)).toContainText("now-/srv/it's here");
+  await expect(screen(page)).not.toContainText('half-3');
+
+  await page.reload();
+  await expect(page.getByTestId('server-status')).toHaveText('Connected');
+  await expect(page.getByTestId('terminal-bookmark-folder-button')).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('terminal and Files share folder bookmarks while file bookmarks stay in Files', async ({ page }) => {
+  await open(page, 'terminal-places-shared');
+  await page.getByTestId('terminal-places-button').click();
+  const menu = page.getByTestId('terminal-places-menu');
+  await expect(page.getByTestId('terminal-places-empty')).toHaveText('No bookmarks yet.');
+  await page.getByTestId('terminal-places-add-button').click();
+  const dialog = page.getByTestId('terminal-bookmark-path');
+  await expect(dialog).toBeVisible();
+  const input = page.getByTestId('terminal-bookmark-path-input');
+  await input.fill('srv/files');
+  await press(page, 'terminal-bookmark-path-confirm-button');
+  await expect(page.getByTestId('terminal-bookmark-path-error')).toHaveText('Enter a full path that starts with /.');
+  await expect(dialog).toBeVisible();
+  await input.fill('/srv/files/');
+  await press(page, 'terminal-bookmark-path-confirm-button');
+  await expect(dialog).toBeHidden();
+  await page.getByTestId('terminal-places-button').click();
+  const folder = menu.locator('[data-testid^="terminal-places-bookmark-"]').filter({ has: page.getByText('/srv/files', { exact: true }) });
+  await expect(folder).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
+
+  await page.getByTestId('terminal-input').focus();
+  await page.keyboard.type('cd /srv/files');
+  await page.keyboard.press('Enter');
+  const star = page.getByTestId('terminal-bookmark-folder-button');
+  await expect(star).toHaveAttribute('aria-pressed', 'true');
+
+  await tab(page, 'files').click();
+  await firstFiles(page);
+  await show(page, '/srv/files');
+  await page.getByTestId('files-places-button').click();
+  await expect(bookmark(page, '/srv/files')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await openRowMenu(page, 'notes.txt');
+  await page.getByTestId('files-menu-bookmark-button').click();
+  await expect(page.getByTestId('files-menu')).toBeHidden();
+
+  await tab(page, 'terminal').click();
+  await page.getByTestId('terminal-places-button').click();
+  await expect(folder).toBeVisible();
+  await expect(menu.getByText('/srv/files/notes.txt', { exact: true })).toHaveCount(0);
+  await menu.locator('[aria-label="Remove bookmark /srv/files"]').click();
+  await expect(folder).toHaveCount(0);
+  await expect(star).toHaveAttribute('aria-pressed', 'false');
+  await expect(menu).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
+  await expect(page.getByTestId('terminal-places-button')).toBeFocused();
+
+  await tab(page, 'files').click();
+  await page.getByTestId('files-places-button').click();
+  await expect(bookmark(page, '/srv/files')).toHaveCount(0);
+  await expect(bookmark(page, '/srv/files/notes.txt')).toBeVisible();
 });
 
 test('a bookmark and recent folder still show after a reload', async ({ page }) => {

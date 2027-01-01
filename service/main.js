@@ -27223,17 +27223,35 @@ async function parsePrivateKey(content, passphrase) {
 // src/service/terminal.ts
 import { randomUUID } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
+
+// src/shell.ts
+var CWD_OSC = 697;
+var quoteShellWord = (value) => `'${value.replace(/['\\]/g, "'\\$&'")}'`;
+
+// src/service/terminal.ts
 var KEPT = 1e6;
 var MAX_ANSWER = 256000;
 var MAX_UNREAD = 500000;
 var READER_GONE = 5000;
 var endOf = (shell) => shell.start + shell.text.length;
+var bashCwd = String.raw`printf '\033]${CWD_OSC};%s\007' "$PWD"`;
+var fishCwd = String.raw`function __openchamber_cwd --on-variable PWD
+    printf '\033]${CWD_OSC};%s\007' "$PWD"
+end
+__openchamber_cwd`;
 function startCommand(folder) {
   const path = folder.replace(/^~(\/|$)/, "");
-  if (!path)
-    return null;
-  const target = path.startsWith("/") ? path : `./${path}`;
-  return `cd '${target.replace(/['\\]/g, "'\\$&'")}' 2>/dev/null; exec "$SHELL" -l`;
+  const target = path ? `cd ${quoteShellWord(path.startsWith("/") ? path : `./${path}`)} 2>/dev/null; ` : "";
+  const integration = [
+    "shell=${SHELL:-/bin/sh}",
+    'case "${shell##*/}" in',
+    `  bash|sh) exec env PROMPT_COMMAND=${quoteShellWord(bashCwd)} "$shell" -l ;;`,
+    `  fish) exec "$shell" -l --init-command=${quoteShellWord(fishCwd)} ;;`,
+    '  *) exec "$shell" -l ;;',
+    "esac"
+  ].join(`
+`);
+  return `${target}exec sh -c ${quoteShellWord(integration)}`;
 }
 async function openShell(client, folder, onOutput, signal) {
   const pty = { term: "xterm-256color", cols: 80, rows: 24 };
@@ -27263,10 +27281,7 @@ async function openShell(client, folder, onOutput, signal) {
       reject(new Error("The connection was cancelled."));
     };
     signal?.addEventListener("abort", onAbort, { once: true });
-    if (command)
-      client.exec(command, { pty }, done);
-    else
-      client.shell(pty, done);
+    client.exec(command, { pty }, done);
   });
   const shell = { id: randomUUID(), channel, text: "", start: 0, readTo: 0, readAt: 0, owner: null, cols: pty.cols, rows: pty.rows };
   const decoder = new StringDecoder("utf8");

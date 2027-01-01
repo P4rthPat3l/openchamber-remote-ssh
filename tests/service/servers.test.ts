@@ -205,6 +205,7 @@ async function startAsking(decide: (context: AuthContext, told: string[]) => voi
       const session = accept();
       session.on('pty', (done) => done?.());
       session.on('shell', (done) => void done().write('welcome'));
+      session.on('exec', (done) => void done().write('welcome'));
     });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

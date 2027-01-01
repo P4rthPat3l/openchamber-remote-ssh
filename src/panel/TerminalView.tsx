@@ -2,10 +2,14 @@ import type { HostThemeTokens } from '@openchamber/sdk';
 import { SearchAddon, type ISearchOptions } from '@xterm/addon-search';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal, type ITheme } from '@xterm/xterm';
-import { RiArrowDownSLine, RiArrowUpSLine, RiCloseLine, RiDownload2Line, RiEraserLine, RiRefreshLine, RiSearchLine, RiZoomInLine, RiZoomOutLine } from '@remixicon/react';
+import { RiArrowDownSLine, RiArrowUpSLine, RiBookmarkLine, RiCloseLine, RiDownload2Line, RiEraserLine, RiRefreshLine, RiSearchLine, RiStarFill, RiStarLine, RiZoomInLine, RiZoomOutLine } from '@remixicon/react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import type { ChangedEvent, ReadAnswer, TerminalLogAnswer } from '../contract.ts';
+import type { Bookmark, ChangedEvent, ReadAnswer, TerminalLogAnswer } from '../contract.ts';
+import { CWD_OSC, quoteShellWord } from '../shell.ts';
+import { below, type MenuAt } from './ContextMenu.tsx';
 import { IconButton } from './kit.tsx';
+import { NameDialog } from './NameDialog.tsx';
+import { PlacesMenu } from './PlacesMenu.tsx';
 import { copy, messageOf, post, randomId, sendBytes, ServiceFailure, type Host } from './service.ts';
 
 /** Tells this window from others that show the same terminal. */
@@ -92,6 +96,7 @@ type Props = {
   host: Host;
   serverId: string;
   serverName: string;
+  bookmarks: Bookmark[];
   shell: { id: string; end: number };
   theme: HostThemeTokens;
   /** False while another tab covers it. It keeps its size then. */
@@ -119,6 +124,10 @@ export function TerminalView(props: Props) {
   const fontSizeRef = useRef(savedFontSize);
   fontSizeRef.current = fontSize;
   const [isSavingLog, setIsSavingLog] = useState(false);
+  const [cwd, setCwd] = useState<string>();
+  const [placesAt, setPlacesAt] = useState<Omit<MenuAt, 'items'>>();
+  const [closePlaces] = useState(() => () => setPlacesAt(undefined));
+  const [isAddingBookmark, setIsAddingBookmark] = useState(false);
   const [isCtrl, setIsCtrl] = useState(false);
   const ctrl = useRef(false);
 
@@ -133,6 +142,7 @@ export function TerminalView(props: Props) {
 
   useEffect(() => {
     if (!box.current) return;
+    setCwd(undefined);
     const xterm = new Terminal({
       theme: toTheme(latest.current.theme),
       fontFamily: latest.current.theme.mono,
@@ -153,6 +163,10 @@ export function TerminalView(props: Props) {
     const stopSearch = searchAddon.onDidChangeResults((answer) => setResults({ resultIndex: answer.resultIndex, resultCount: answer.resultCount }));
     xterm.open(box.current);
     fit.fit();
+    const cwdWatch = xterm.parser.registerOscHandler(CWD_OSC, (data) => {
+      if (data.startsWith('/')) setCwd(data);
+      return true;
+    });
     xterm.textarea?.setAttribute('data-testid', 'terminal-input');
     const target = { id: serverId, shell: shellId, viewer };
     let isDisposed = false;
@@ -299,6 +313,7 @@ export function TerminalView(props: Props) {
       terminal.current = null;
       search.current = null;
       stopSearch.dispose();
+      cwdWatch.dispose();
       clearTimeout(settling);
       resizing.disconnect();
       stopEvents();
@@ -390,6 +405,33 @@ export function TerminalView(props: Props) {
     }
   };
 
+  const changeBookmark = async (path: string, isOn: boolean) => {
+    try {
+      await post(host, '/paths/bookmark', { id: serverId, path, kind: 'folder', isOn });
+    } catch (error) {
+      await host.toast({ kind: 'error', message: messageOf(error) });
+    }
+  };
+
+  const jumpToFolder = (path: string) => {
+    if (!latest.current.isConnected) {
+      void host.toast({ kind: 'error', message: 'Connect again first.' });
+      return;
+    }
+    const xterm = terminal.current?.xterm;
+    if (!xterm) return;
+    xterm.focus();
+    xterm.input(`\x05\x15cd ${quoteShellWord(path)}\r`);
+  };
+
+  const addBookmark = async (value: string) => {
+    const trimmed = value.trim();
+    if (!trimmed.startsWith('/')) throw new Error('Enter a full path that starts with /.');
+    const path = trimmed.replace(/\/+$/, '') || '/';
+    if (path.length > 4096) throw new Error('Enter a path of at most 4096 characters.');
+    await post(host, '/paths/bookmark', { id: serverId, path, kind: 'folder', isOn: true });
+  };
+
   const pressKey = (data: string) => {
     const current = terminal.current;
     if (!current || !props.isConnected) return;
@@ -414,6 +456,7 @@ export function TerminalView(props: Props) {
       searchInput.current?.select();
     } else setIsSearchOpen(true);
   };
+  const isCwdBookmarked = cwd !== undefined && props.bookmarks.some((bookmark) => bookmark.path === cwd);
 
   return (
     <div className="terminal-view">
@@ -423,6 +466,19 @@ export function TerminalView(props: Props) {
             <RiSearchLine />
           </IconButton>
         </span>
+        <IconButton
+          testId="terminal-bookmark-folder-button"
+          label={isCwdBookmarked ? 'Remove bookmark for this folder' : 'Bookmark this folder'}
+          title={cwd ?? 'The shell has not reported its folder.'}
+          disabled={cwd === undefined}
+          isPressed={isCwdBookmarked}
+          onClick={() => cwd && void changeBookmark(cwd, !isCwdBookmarked)}
+        >
+          {isCwdBookmarked ? <RiStarFill /> : <RiStarLine />}
+        </IconButton>
+        <IconButton testId="terminal-places-button" label="Bookmarks" onClick={(event) => setPlacesAt(below(event.currentTarget))}>
+          <RiBookmarkLine />
+        </IconButton>
         <IconButton testId="terminal-save-button" label="Save scrollback" disabled={isSavingLog} onClick={() => void saveScrollback()}>
           <RiDownload2Line />
         </IconButton>
@@ -508,6 +564,34 @@ export function TerminalView(props: Props) {
           </div>
         ) : null}
       </div>
+      {placesAt ? (
+        <PlacesMenu
+          at={placesAt}
+          bookmarks={props.bookmarks.filter((bookmark) => bookmark.kind === 'folder')}
+          label="Bookmarks"
+          emptyText="No bookmarks yet."
+          testIdPrefix="terminal-places"
+          onOpen={(bookmark) => jumpToFolder(bookmark.path)}
+          onRemove={(path) => void changeBookmark(path, false)}
+          onAdd={() => setIsAddingBookmark(true)}
+          onClose={closePlaces}
+        />
+      ) : null}
+      {isAddingBookmark ? (
+        <NameDialog
+          testId="terminal-bookmark-path"
+          title="Add bookmark by path"
+          body={`Type the full path of a folder on ${props.serverName}.`}
+          label="Path"
+          confirmLabel="Add bookmark"
+          name=""
+          isFolder
+          inputTestId="terminal-bookmark-path-input"
+          onSubmit={addBookmark}
+          onLateFailure={(message) => void host.toast({ kind: 'error', message })}
+          onClose={() => setIsAddingBookmark(false)}
+        />
+      ) : null}
     </div>
   );
 }

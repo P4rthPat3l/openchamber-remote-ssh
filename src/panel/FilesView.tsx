@@ -557,6 +557,9 @@ export function FilesView({ host, serverId, serverName, isConnected, transfer, d
           at={placesAt}
           bookmarks={bookmarks}
           recents={recents}
+          label="Bookmarks and recent folders"
+          emptyText="No bookmarks or recent folders yet."
+          testIdPrefix="files-places"
           onOpen={openBookmark}
           onRecent={openRecent}
           onRemove={(path) => void changeBookmark(path, bookmarks.find((bookmark) => bookmark.path === path)?.kind ?? 'folder', false)}

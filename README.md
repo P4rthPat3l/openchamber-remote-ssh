@@ -62,6 +62,7 @@ Mistakes are checked when you press Save and shown under each field.
 - Ctrl+Shift+C copies selected text, Ctrl+Shift+V pastes it, and Ctrl+Shift+Up moves focus to the tabs.
 - Ctrl+F, or Cmd+F on a Mac, searches the scrollback. Matches are highlighted and counted. Enter and Shift+Enter move between matches, and Escape closes the search bar and returns to the terminal.
 - The bar above the terminal saves or clears the scrollback and changes its text size. Ctrl+=, Ctrl+- and Ctrl+0, or Cmd on a Mac, zoom too. The size runs from 8 px to 24 px and new terminals keep the last size.
+- The star above the terminal bookmarks the folder the shell is in (bash and fish report it automatically). The bookmark button opens Bookmarks; choosing one clears a half-typed command and runs `cd` to that folder. Add bookmark by path… adds a folder manually. Folder bookmarks are shared with Files; file bookmarks stay in Files.
 - Save scrollback writes the output to a new `.log` file in Downloads, or the home folder if Downloads is missing. The name includes the server and the time. An existing file is never replaced.
 - Clear scrollback clears the scrollback and screen, leaving the current line. The shell keeps running.
 - The Overview tab shows the server's operating system, uptime, load average, memory, disks, listening TCP ports and logged-in users. It refreshes while shown and has a Refresh button.
@@ -72,7 +73,7 @@ Mistakes are checked when you press Save and shown under each field.
 
 - Files starts in the server's folder. Type a path to move, or open folders and files in the list. Folders come first, then files, both by name. Hidden files are listed.
 - Press a text file up to 1 MB to edit it, with line numbers. Larger or non-text files show their size and a Download action.
-- The star in the folder bar bookmarks the folder shown, and a folder or file row's menu bookmarks that item. The bookmark button opens Places with Bookmarks and the last 8 Recent folders.
+- The star in the folder bar bookmarks the folder shown, and a folder or file row's menu bookmarks that item. The bookmark button opens Places with Bookmarks and the last 8 Recent folders. Folder bookmarks also appear in the terminal's Bookmarks menu; file bookmarks stay in Files.
 - Press Save or Ctrl+S, Cmd+S on a Mac, to write changes back. Save is off until something changes. The new file replaces the old one in one step and keeps its permissions, its CRLF or LF line endings, and a UTF-8 BOM. Mixed line endings and old Mac line endings open read-only, because saving would change lines you did not touch.
 - If the file changed on the server since you opened it, Save does not overwrite it silently. Reload discards your changes and opens the newer copy, Overwrite replaces the server copy with yours, or Keep editing leaves both alone. A file deleted on the server is not recreated.
 - Leaving the file, the server, disconnecting, reconnecting, removing the server or closing the window with unsaved changes asks first.

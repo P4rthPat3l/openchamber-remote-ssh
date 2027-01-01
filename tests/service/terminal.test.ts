@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:f
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import type { ChangedEvent, ReadAnswer, TerminalLogAnswer } from '../../src/contract.ts';
+import { CWD_OSC } from '../../src/shell.ts';
 import { startService, startSshd, stopServices, temporaryFolder, type Service, type Sshd } from './harness.ts';
 
 let sshd: Sshd;
@@ -168,6 +169,16 @@ test('the terminal opens in the folder of the server, and at home when it is gon
     const shell = shellId(await service.open(sshd, { id, folder }));
     await service.type(id, shell, 'echo "<$PWD>"\r');
     expect(await service.output(id, shell, /<\/.*>/)).toContain(`<${expected}>`);
+  }
+});
+
+test('the terminal reports its folder after startup and cd for bash and fish', async () => {
+  for (const user of ['deploy', 'fisher']) {
+    const id = `cwd-${user}`;
+    const shell = shellId(await service.open(sshd, { id, user, folder: '/srv/files' }));
+    await service.output(id, shell, new RegExp(`\\x1b\\]${CWD_OSC};/srv/files\\x07`));
+    await service.type(id, shell, 'cd /srv\r');
+    expect(await service.output(id, shell, new RegExp(`\\x1b\\]${CWD_OSC};/srv\\x07`))).toContain(`\x1b]${CWD_OSC};/srv\x07`);
   }
 });
 

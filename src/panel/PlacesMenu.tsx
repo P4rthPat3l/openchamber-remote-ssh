@@ -1,4 +1,4 @@
-import { RiCloseLine, RiFileLine, RiFolderLine } from '@remixicon/react';
+import { RiAddLine, RiCloseLine, RiFileLine, RiFolderLine } from '@remixicon/react';
 import { useEffect, useLayoutEffect, useRef, type KeyboardEvent } from 'react';
 import type { Bookmark } from '../contract.ts';
 
@@ -17,15 +17,20 @@ function placeKey(path: string): string {
 type Props = {
   at: At;
   bookmarks: Bookmark[];
-  recents: string[];
+  recents?: string[];
+  label: string;
+  emptyText: string;
+  testIdPrefix: string;
   onOpen: (bookmark: Bookmark) => void;
-  onRecent: (path: string) => void;
+  onRecent?: (path: string) => void;
   onRemove: (path: string) => void;
+  onAdd?: () => void;
   onClose: () => void;
 };
 
-export function PlacesMenu({ at, bookmarks, recents, onOpen, onRecent, onRemove, onClose }: Props) {
+export function PlacesMenu({ at, bookmarks, recents, label, emptyText, testIdPrefix, onOpen, onRecent, onRemove, onAdd, onClose }: Props) {
   const menu = useRef<HTMLDivElement>(null);
+  const shownRecents = onRecent && recents ? recents : [];
 
   useLayoutEffect(() => {
     const element = menu.current;
@@ -47,17 +52,22 @@ export function PlacesMenu({ at, bookmarks, recents, onOpen, onRecent, onRemove,
       if (event.target instanceof Node && menu.current?.contains(event.target)) return;
       onClose();
     };
+    // Scrolling the terminal does not move the toolbar that opened the menu.
+    const closeOnScroll = (event: Event) => {
+      if (event.target instanceof Node && (menu.current?.contains(event.target) || !event.target.contains(at.origin))) return;
+      onClose();
+    };
     document.addEventListener('pointerdown', closeOutside, true);
-    window.addEventListener('scroll', closeOutside, true);
+    window.addEventListener('scroll', closeOnScroll, true);
     window.addEventListener('resize', onClose);
     window.addEventListener('blur', onClose);
     return () => {
       document.removeEventListener('pointerdown', closeOutside, true);
-      window.removeEventListener('scroll', closeOutside, true);
+      window.removeEventListener('scroll', closeOnScroll, true);
       window.removeEventListener('resize', onClose);
       window.removeEventListener('blur', onClose);
     };
-  }, [onClose]);
+  }, [at.origin, onClose]);
 
   const leave = () => {
     onClose();
@@ -92,15 +102,15 @@ export function PlacesMenu({ at, bookmarks, recents, onOpen, onRecent, onRemove,
     <div
       className="oc-sdk oc-sdk-popup context-menu places-menu"
       role="menu"
-      aria-label="Bookmarks and recent folders"
-      data-testid="files-places-menu"
+      aria-label={label}
+      data-testid={`${testIdPrefix}-menu`}
       tabIndex={-1}
       ref={menu}
       onKeyDown={onKeyDown}
     >
-      {bookmarks.length === 0 && recents.length === 0 ? (
-        <p className="places-empty muted" data-testid="files-places-empty">
-          No bookmarks or recent folders yet.
+      {bookmarks.length === 0 && shownRecents.length === 0 ? (
+        <p className="places-empty muted" data-testid={`${testIdPrefix}-empty`}>
+          {emptyText}
         </p>
       ) : null}
       {bookmarks.length > 0 ? (
@@ -112,11 +122,11 @@ export function PlacesMenu({ at, bookmarks, recents, onOpen, onRecent, onRemove,
                 type="button"
                 role="menuitem"
                 className="oc-sdk-option places-open"
-                data-testid={`files-places-bookmark-${placeKey(bookmark.path)}`}
+                data-testid={`${testIdPrefix}-bookmark-${placeKey(bookmark.path)}`}
                 title={bookmark.path}
                 onClick={() => {
-                  onOpen(bookmark);
                   leave();
+                  onOpen(bookmark);
                 }}
               >
                 {bookmark.kind === 'folder' ? <RiFolderLine aria-hidden /> : <RiFileLine aria-hidden />}
@@ -126,7 +136,7 @@ export function PlacesMenu({ at, bookmarks, recents, onOpen, onRecent, onRemove,
                 type="button"
                 className="oc-sdk oc-sdk-btn icon-button places-remove"
                 aria-label={`Remove bookmark ${bookmark.path}`}
-                data-testid={`files-places-remove-${placeKey(bookmark.path)}`}
+                data-testid={`${testIdPrefix}-remove-${placeKey(bookmark.path)}`}
                 onClick={(event) => {
                   event.stopPropagation();
                   onRemove(bookmark.path);
@@ -138,26 +148,43 @@ export function PlacesMenu({ at, bookmarks, recents, onOpen, onRecent, onRemove,
           ))}
         </div>
       ) : null}
-      {recents.length > 0 ? (
+      {shownRecents.length > 0 ? (
         <div className="places-section" role="group" aria-label="Recent folders">
           <p className="places-heading muted">Recent folders</p>
-          {recents.map((path) => (
+          {shownRecents.map((path) => (
             <button
               key={path}
               type="button"
               role="menuitem"
               className="oc-sdk-option places-open"
-              data-testid={`files-places-recent-${placeKey(path)}`}
+              data-testid={`${testIdPrefix}-recent-${placeKey(path)}`}
               title={path}
               onClick={() => {
-                onRecent(path);
                 leave();
+                onRecent?.(path);
               }}
             >
               <RiFolderLine aria-hidden />
               <span className="places-path">{path}</span>
             </button>
           ))}
+        </div>
+      ) : null}
+      {onAdd ? (
+        <div className="places-section" role="group" aria-label="Add bookmark">
+          <button
+            type="button"
+            role="menuitem"
+            className="oc-sdk-option places-open places-add"
+            data-testid={`${testIdPrefix}-add-button`}
+            onClick={() => {
+              leave();
+              onAdd();
+            }}
+          >
+            <RiAddLine aria-hidden />
+            <span>Add bookmark by path…</span>
+          </button>
         </div>
       ) : null}
     </div>

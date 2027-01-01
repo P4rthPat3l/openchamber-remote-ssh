@@ -13,6 +13,7 @@ type Props = {
   name: string;
   /** Selects all of the name, where a file keeps its ending. */
   isFolder: boolean;
+  inputTestId?: string;
   /** A rejection is shown under the field. */
   onSubmit: (name: string) => Promise<void>;
   /** A rejection that arrives after the window was closed. */
@@ -21,7 +22,7 @@ type Props = {
 };
 
 /** Asks for the name of a file or folder. */
-export function NameDialog({ testId, title, body, label, confirmLabel, name, isFolder, onSubmit, onLateFailure, onClose }: Props) {
+export function NameDialog({ testId, title, body, label, confirmLabel, name, isFolder, inputTestId, onSubmit, onLateFailure, onClose }: Props) {
   const [value, setValue] = useState(name);
   const [failure, setFailure] = useState<string>();
   const input = useRef<HTMLInputElement>(null);
@@ -56,7 +57,7 @@ export function NameDialog({ testId, title, body, label, confirmLabel, name, isF
         <input
           ref={input}
           className="oc-sdk oc-sdk-input"
-          data-testid={`${testId}-name-input`}
+          data-testid={inputTestId ?? `${testId}-name-input`}
           aria-invalid={failure !== undefined}
           spellCheck={false}
           autoCapitalize="off"

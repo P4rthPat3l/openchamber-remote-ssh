@@ -87,6 +87,9 @@ async function startHoldingShellServer() {
       session.on('shell', () => {
         state.shells += 1;
       });
+      session.on('exec', () => {
+        state.shells += 1;
+      });
     });
     client.on('error', () => {});
   });
