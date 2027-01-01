@@ -90,6 +90,7 @@ export const fileSaveQuery = z.object({
 export const terminalLogQuery = z.object({ server: z.string().max(1000) });
 export const localRequest = z.object({ folder: z.string().nullable() });
 export const localFolderRequest = z.object({ folder: z.string().startsWith('/'), name: fileName });
+export const localFilesRequest = z.object({ path: line.nullable() });
 export const downloadRequest = z.object({ id, path: z.string(), folder: z.string().startsWith('/'), isReplacing: z.boolean() });
 export const transferRequest = z.object({ id });
 export const keyRequest = z.object({ path: line });
@@ -237,6 +238,9 @@ export type UploadCheckAnswer = { taken: UploadRequest['replace'] };
 export type TransferAnswer = { transfer: string };
 /** `folders` are the names of the folders in `folder`. */
 export type LocalAnswer = { folder: string; folders: string[]; downloads: string; home: string };
+export type LocalFileEntry = { name: string; kind: 'folder' | 'file' };
+/** `folder` holds `entries`, `selected` is the file the requested path named, and `more` counts entries left out. */
+export type LocalFilesAnswer = { folder: string; entries: LocalFileEntry[]; more: number; selected: string | null; home: string; sshFolder: string | null };
 
 /** A warning says that a password could not be saved or deleted. The rest was done. */
 export type ChangeAnswer = { warning: string | null };

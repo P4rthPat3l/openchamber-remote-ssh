@@ -1,13 +1,14 @@
 import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
-import type { LocalAnswer, LocalFolderRequest, TerminalLogAnswer } from '../contract.ts';
+import { basename, dirname, join, resolve } from 'node:path';
+import type { LocalAnswer, LocalFileEntry, LocalFilesAnswer, LocalFolderRequest, TerminalLogAnswer } from '../contract.ts';
 import { runCommand } from './command.ts';
 import { messageOf, ServiceError } from './errors.ts';
-import { shortenHome } from './ssh-config.ts';
+import { expandHome, shortenHome } from './ssh-config.ts';
 import { readLastFolder } from './store.ts';
 
 const MAX_LOG = 32 * 1024 * 1024;
+const MAX_LOCAL_FILES = 1000;
 
 const names = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
@@ -101,4 +102,64 @@ export async function listLocal(asked: string | null): Promise<LocalAnswer> {
       }),
   );
   return { folder, folders: folders.filter((name) => name !== null).toSorted(names.compare), downloads, home: homedir() };
+}
+
+async function pathKind(path: string): Promise<'folder' | 'file' | null> {
+  const stats = await inTime(path, stat(path), 2000).catch((error) => {
+    if (error instanceof ServiceError) throw error;
+    return null;
+  });
+  if (stats?.isDirectory()) return 'folder';
+  return stats?.isFile() ? 'file' : null;
+}
+
+async function chooseLocalFolder(asked: string | null, home: string, fallback: string): Promise<{ folder: string; selected: string | null }> {
+  const trimmed = asked?.trim() ?? '';
+  if (!trimmed) return { folder: fallback, selected: null };
+  const full = trimmed === '~' ? home : resolve(expandHome(trimmed));
+  const kind = await pathKind(full);
+  if (kind === 'folder') return { folder: full, selected: null };
+  if (kind === 'file') return { folder: dirname(full), selected: basename(full) };
+  const parent = dirname(full);
+  if (parent !== full && (await answersAsFolder(parent))) return { folder: parent, selected: null };
+  return { folder: fallback, selected: null };
+}
+
+/** Lists folders and files on this computer for choosing a key. Hidden entries are included. */
+export async function listLocalFiles(asked: string | null): Promise<LocalFilesAnswer> {
+  const home = homedir();
+  const sshPath = join(home, '.ssh');
+  const sshFolder = (await answersAsFolder(sshPath)) ? sshPath : null;
+  const { folder, selected: requested } = await chooseLocalFolder(asked, home, sshFolder ?? home);
+  const entries = await inTime(
+    folder,
+    readdir(folder, { withFileTypes: true }).catch((error) => {
+      if (error.code === 'EACCES' || error.code === 'EPERM') throw new ServiceError('FAILED', `You are not allowed to open ${folder}.`);
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') throw new ServiceError('FAILED', `There is no folder at ${folder}.`);
+      throw new ServiceError('FAILED', `Could not open ${folder}. ${messageOf(error)}`);
+    }),
+  );
+  const files: LocalFileEntry[] = [];
+  const links: string[] = [];
+  for (const entry of entries) {
+    if (entry.isDirectory()) files.push({ name: entry.name, kind: 'folder' });
+    else if (entry.isFile()) files.push({ name: entry.name, kind: 'file' });
+    else if (entry.isSymbolicLink()) links.push(entry.name);
+  }
+  const linked = await Promise.all(
+    links.map(async (name): Promise<LocalFileEntry | null> => {
+      const path = join(folder, name);
+      const kind = await inTime(path, stat(path), 1500)
+        .then((stats) => (stats.isDirectory() ? 'folder' : stats.isFile() ? 'file' : null))
+        .catch(() => null);
+      return kind ? { name, kind } : null;
+    }),
+  );
+  const all = [...files, ...linked.filter((entry) => entry !== null)].toSorted(
+    (one, other) => Number(one.kind === 'file') - Number(other.kind === 'file') || names.compare(one.name, other.name),
+  );
+  const shown = all.slice(0, MAX_LOCAL_FILES);
+  const picked = requested !== null ? all.find((entry) => entry.kind === 'file' && entry.name === requested) : undefined;
+  if (picked && !shown.includes(picked)) shown[shown.length - 1] = picked;
+  return { folder, entries: shown, more: all.length - shown.length, selected: picked?.name ?? null, home, sshFolder };
 }

@@ -21,7 +21,7 @@ An OpenChamber extension that adds an SSH terminal and file browser to the right
 
 | Area | What you can do |
 | --- | --- |
-| Servers | Add, edit, group and remove saved servers. Sign in with a key file (OpenSSH, PEM, PuTTY `.ppk`, or a `.pub` path that finds its private key), a password, or a key held in your SSH agent. Connect through another saved server as a jump host. Hosts from `~/.ssh/config` are suggested while you type. A server can be shown in one project or in All projects. |
+| Servers | Add, edit, group and remove saved servers. Sign in with a key file (OpenSSH, PEM, PuTTY `.ppk`, or a `.pub` path that finds its private key), a password, or a key held in your SSH agent. Keys in `~/.ssh` are listed, and the folder button beside Private key browses files on the computer that runs OpenChamber. Connect through another saved server as a jump host. Hosts from `~/.ssh/config` are suggested while you type. A server can be shown in one project or in All projects. |
 | Connection test | Test the host, sign-in and key from the form, and pick a remote folder, before saving. A new host asks you to trust its fingerprint before any password is sent. |
 | Terminal | Open a full interactive shell in the server's folder. It keeps running when you leave the panel or reload the window. Ctrl+F searches the scrollback. Zoom, clear or save the scrollback. Lost connections retry automatically, and the open server, tab and folder come back after a restart. |
 | Overview | See Linux uptime, load average, memory, disk use, listening TCP ports and logged-in users on the same connection. |
@@ -43,7 +43,7 @@ Remote SSH opens in the OpenChamber phone app as a workspace tab. The panel lays
 
 1. Press Add server, or the `+` on a group.
 2. Type a host. Matching hosts from `~/.ssh/config` appear. Choosing one fills in the host, port, user and key.
-3. Choose Private key, Password or SSH agent. A key kept outside `~/.ssh` is typed as a path. The key can be an OpenSSH or PEM private key or a PuTTY `.ppk` key (version 2 or 3, unencrypted or with a passphrase). A public key file in OpenSSH or RFC 4716 format (`.pub`) is accepted too: the form replaces it with the matching private key found in the same folder or `~/.ssh`. The passphrase field appears only when the key has one. SSH agent uses the keys loaded in your SSH agent and asks for no key file or passphrase.
+3. Choose Private key, Password or SSH agent. The key list holds the private keys found in `~/.ssh`, including PuTTY `.ppk` keys. A path can be typed, or press the folder button beside Private key to choose any key file on the computer that runs OpenChamber. The Choose a key file window starts in the key's folder, or `~/.ssh` when the field is empty, and has Home, SSH folder, Up, folders and files. The key can be an OpenSSH or PEM private key or a PuTTY `.ppk` key (version 2 or 3, unencrypted or with a passphrase). A public key file in OpenSSH or RFC 4716 format (`.pub`) is accepted too: the form replaces it with the matching private key found in the same folder or `~/.ssh`. The passphrase field appears only when the key has one. SSH agent uses the keys loaded in your SSH agent and asks for no key file or passphrase.
 4. To connect through another saved server, choose it in Jump host. Connect to that server once first so its fingerprint is trusted. A server that uses a jump host, or is not trusted yet, is disabled in the list. Jump host is saved with the target server and does not change its own host, sign-in method or folder.
 5. Press Test connection to check the values without saving. Compare a new host's fingerprint, then press Trust and test. Saving after a trusted test keeps that fingerprint. If the jump host needs a password or passphrase that is not saved, the test asks for it without saving it.
 6. Press the folder button beside Folder on the server to pick a folder. It lists only folders, with Up, Home and Use this folder.
@@ -142,6 +142,7 @@ Remote SSH has no analytics and no server of its own. It contacts a server only 
 - A server stores up to 100 bookmarks and the last 8 recent folders.
 - A text file up to 1 MB opens to read and edit. A save that would grow it beyond 1 MB is refused.
 - A folder shows its first 5,000 items, and the file filter searches only the items loaded in the list.
+- Choose a key file shows up to 1,000 items in a folder and says how many more there are. A local folder that does not answer gives up after a few seconds.
 - Folders are not uploaded or downloaded.
 - The terminal keeps the last 10,000 lines. Saving scrollback writes those lines to a new file of at most 32 MB in Downloads or the home folder.
 - One upload, download, delete or save runs at a time.

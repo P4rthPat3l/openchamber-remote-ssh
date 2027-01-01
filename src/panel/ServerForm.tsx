@@ -4,6 +4,7 @@ import { jumpIdentityOf, type ChangeAnswer, type JumpInfo, type KeyAnswer, type 
 import { Dialog } from './Dialog.tsx';
 import { Field, SecretField, SelectField, Switch } from './Field.tsx';
 import { FolderPicker } from './FolderPicker.tsx';
+import { KeyPicker } from './KeyPicker.tsx';
 import { Button, Fingerprint, IconButton } from './kit.tsx';
 import { messageOf, post, randomId, ServiceFailure, type Host } from './service.ts';
 
@@ -60,6 +61,7 @@ export function ServerForm(props: {
   const [isSaving, setIsSaving] = useState(false);
   const [test, setTest] = useState<TestState>();
   const [isPicking, setIsPicking] = useState(false);
+  const [isPickingKey, setIsPickingKey] = useState(false);
   const [{ hosts, keys }, setSuggestions] = useState<SuggestionsAnswer>({ hosts: [], keys: [] });
   const keyInfo = useKeyInfo(host, auth === 'key' ? values.keyPath : '', keys);
   const isEncrypted = keyInfo.isEncrypted;
@@ -332,6 +334,11 @@ export function ServerForm(props: {
             // A chosen key does not narrow the list, so another one can be chosen.
             suggestions={keys.filter(({ path }) => isListed(values.keyPath) || path.includes(values.keyPath)).map(({ path }) => ({ id: path, title: path }))}
             onPick={(keyPath) => change({ keyPath })}
+            trailing={
+              <IconButton testId="server-form-key-browse-button" label="Browse key files" disabled={isBusy} onClick={() => setIsPickingKey(true)}>
+                <RiFolderOpenLine />
+              </IconButton>
+            }
           />
         ) : null}
         {hasSecretField ? (
@@ -468,6 +475,17 @@ export function ServerForm(props: {
           }}
           onStale={() => setTest(undefined)}
           onClose={() => setIsPicking(false)}
+        />
+      ) : null}
+      {isPickingKey ? (
+        <KeyPicker
+          host={host}
+          initialPath={values.keyPath}
+          onPick={(keyPath) => {
+            change({ keyPath });
+            setIsPickingKey(false);
+          }}
+          onClose={() => setIsPickingKey(false)}
         />
       ) : null}
     </div>

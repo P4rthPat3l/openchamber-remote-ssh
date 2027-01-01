@@ -9,6 +9,7 @@ import {
   filesRequest,
   inputRequest,
   keyRequest,
+  localFilesRequest,
   localFolderRequest,
   localRequest,
   nameRequest,
@@ -42,7 +43,7 @@ import { jumpProblem } from './jump.ts';
 import { keyProblemMessage, readKey, readKeys, resolveKey } from './keys.ts';
 import { tryServerChange } from './server-lock.ts';
 import { createFile, createFolder, listFolder, readRemoteFile, renameItem, saveRemoteFile } from './files.ts';
-import { addFolder, listLocal, saveTerminalLog } from './local.ts';
+import { addFolder, listLocal, listLocalFiles, saveTerminalLog } from './local.ts';
 import { closeProbe, listProbe, startProbe, trustFromProbe } from './probe.ts';
 import { projectOf } from './project.ts';
 import { collectOverview } from './overview.ts';
@@ -223,6 +224,7 @@ const routes = new Map<string, (body: unknown, query: URLSearchParams) => unknow
     return uploadPart(partQuery.parse(Object.fromEntries(query)), body);
   }],
   ['/local/list', (body) => listLocal(localRequest.parse(body).folder)],
+  ['/local/files', (body) => listLocalFiles(localFilesRequest.parse(body).path)],
   ['/local/folder', (body) => addFolder(localFolderRequest.parse(body))],
   ['/terminal/log', (body, query) => {
     if (!Buffer.isBuffer(body)) throw new ServiceError('BAD_REQUEST', 'The log is sent as bytes.');

@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import ssh2 from 'ssh2';
-import type { ChangedEvent, LocalAnswer, ReadAnswer, State, Transfer, TransferAnswer, UploadCheckAnswer } from '../../src/contract.ts';
+import type { ChangedEvent, LocalAnswer, LocalFilesAnswer, ReadAnswer, State, Transfer, TransferAnswer, UploadCheckAnswer } from '../../src/contract.ts';
 import { attributes, startFake, startProxy, startService, startSshd, stopServices, temporaryFolder, type Service, type Sshd } from './harness.ts';
 
 const MB = 1024 * 1024;
@@ -661,6 +661,98 @@ syncBuiltinESMExports();
   own.stop();
 });
 
+test('local key files are listed with hidden entries, folders, files and links', async () => {
+  const own = await startService(temporary());
+  const files = async (path: string | null) => (await own.post<LocalFilesAnswer>('/local/files', { path })).body;
+  const ssh = join(own.home, '.ssh');
+  mkdirSync(join(ssh, 'tokens'), { recursive: true });
+  mkdirSync(join(ssh, '.hidden-folder'));
+  writeFileSync(join(ssh, 'id_example'), 'key');
+  writeFileSync(join(ssh, '.hidden-key'), 'key');
+  writeFileSync(join(ssh, 'tokens/token'), 'token');
+
+  const initial = await files(null);
+  expect(initial).toMatchObject({ folder: ssh, more: 0, selected: null, home: own.home, sshFolder: ssh });
+  expect(initial.entries.map(({ kind }) => kind)).toEqual(['folder', 'folder', 'file', 'file']);
+  expect(initial.entries.filter(({ kind }) => kind === 'folder').map(({ name }) => name).toSorted()).toEqual(['.hidden-folder', 'tokens']);
+  expect(initial.entries.filter(({ kind }) => kind === 'file').map(({ name }) => name).toSorted()).toEqual(['.hidden-key', 'id_example']);
+
+  const keys = join(own.home, 'keys');
+  for (const folder of ['folder2', 'folder10', 'sub']) mkdirSync(join(keys, folder), { recursive: true });
+  for (const name of ['a key', 'b2', 'b10']) writeFileSync(join(keys, name), name);
+  symlinkSync('sub', join(keys, 'link-folder'));
+  symlinkSync('a key', join(keys, 'link-file'));
+  symlinkSync('missing', join(keys, 'broken'));
+  expect(await files(keys)).toEqual({
+    folder: keys,
+    entries: [
+      { name: 'folder2', kind: 'folder' },
+      { name: 'folder10', kind: 'folder' },
+      { name: 'link-folder', kind: 'folder' },
+      { name: 'sub', kind: 'folder' },
+      { name: 'a key', kind: 'file' },
+      { name: 'b2', kind: 'file' },
+      { name: 'b10', kind: 'file' },
+      { name: 'link-file', kind: 'file' },
+    ],
+    more: 0,
+    selected: null,
+    home: own.home,
+    sshFolder: ssh,
+  });
+  expect(await files(join(keys, 'a key'))).toMatchObject({ folder: keys, selected: 'a key' });
+  expect(await files('~/.ssh/id_example')).toMatchObject({ folder: ssh, selected: 'id_example' });
+  expect(await files('~')).toMatchObject({ folder: own.home, selected: null });
+  expect((await files(join(keys, 'sub', 'missing'))).folder).toBe(join(keys, 'sub'));
+  expect((await files(join(own.home, 'nowhere', 'missing'))).folder).toBe(ssh);
+
+  const denied = join(own.home, 'denied');
+  mkdirSync(denied);
+  chmodSync(denied, 0o000);
+  try {
+    expect(await own.post('/local/files', { path: denied })).toMatchObject({
+      status: 400,
+      body: { error: { code: 'FAILED', message: `You are not allowed to open ${denied}.` } },
+    });
+  } finally {
+    chmodSync(denied, 0o700);
+  }
+  own.stop();
+});
+
+test('local key file listing falls back to home when ~/.ssh is missing', async () => {
+  const own = await startService(temporary());
+  rmSync(join(own.home, '.ssh'), { recursive: true, force: true });
+  expect((await own.post<LocalFilesAnswer>('/local/files', { path: null })).body).toEqual({
+    folder: own.home,
+    entries: [],
+    more: 0,
+    selected: null,
+    home: own.home,
+    sshFolder: null,
+  });
+  own.stop();
+});
+
+test('local key file listing caps a large folder and keeps the named file selected', async () => {
+  const own = await startService(temporary());
+  const folder = join(own.home, 'many');
+  mkdirSync(folder);
+  for (let index = 0; index < 1002; index += 1) writeFileSync(join(folder, `key-${index}`), '');
+  const files = async (path: string | null) => (await own.post<LocalFilesAnswer>('/local/files', { path })).body;
+  const capped = await files(folder);
+  expect(capped.entries).toHaveLength(1000);
+  expect(capped.more).toBe(2);
+  expect(capped.entries.at(-1)?.name).toBe('key-999');
+  const selected = await files(join(folder, 'key-1001'));
+  expect(selected.selected).toBe('key-1001');
+  expect(selected.entries).toHaveLength(1000);
+  expect(selected.entries.at(-1)).toEqual({ name: 'key-1001', kind: 'file' });
+  expect(selected.more).toBe(2);
+  expect(selected.entries.some(({ name }) => name === 'key-999')).toBe(false);
+  own.stop();
+});
+
 test('local folders are listed, and the last one is remembered', async () => {
   const data = temporary();
   const first = await startService(data);
@@ -712,6 +804,7 @@ syncBuiltinESMExports();
   // The last folder and Downloads are passed over.
   expect((await own.post<LocalAnswer>('/local/list', { folder: null })).body.folder).toBe(own.home);
   expect((await own.post('/local/list', { folder: dead })).body.error).toEqual({ code: 'TIMEOUT', message: `${dead} on this computer does not answer.` });
+  expect((await own.post('/local/files', { path: dead })).body.error).toEqual({ code: 'TIMEOUT', message: `${dead} on this computer does not answer.` });
   await own.open(sshd, { id: 'dead' });
   expect((await download('/etc/hostname', dead, { id: 'dead', from: own })).body.error?.code).toBe('TIMEOUT');
   expect(await current(own)).toBeNull();

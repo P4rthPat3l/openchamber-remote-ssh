@@ -378,6 +378,14 @@ button.oc-sdk-btn.icon-button:disabled,
   padding-right: calc(36rem / 14);
 }
 
+#root .field-box:has(> .icon-button) > svg {
+  right: calc(36rem / 14);
+}
+
+#root .field-box:has(> .icon-button):has(> svg) > .oc-sdk-input {
+  padding-right: calc(56rem / 14);
+}
+
 #root .suggestions {
   position: absolute;
   top: calc(100% + 4px);
@@ -1038,8 +1046,12 @@ button.oc-sdk-btn.icon-button:disabled,
 }
 
 .file-line:is(:hover, :focus-within) > .file-row,
-.save-list .file-row:is(:hover, :focus-visible) {
+.save-list .file-row:is(:hover, :focus-visible, [aria-pressed='true']) {
   background-image: var(--focus-fill);
+}
+
+.save-list .file-row[aria-pressed='true'] {
+  box-shadow: inset 0 0 0 1px var(--edge);
 }
 
 .file-line:not([data-kind='file']):is(:hover, :focus-within) > .file-row {
@@ -1444,6 +1456,14 @@ button.oc-sdk-btn.icon-button:disabled,
 
   #root .field-box:has(> .icon-button) > .oc-sdk-input {
     padding-right: 44px;
+  }
+
+  #root .field-box:has(> .icon-button) > svg {
+    right: 44px;
+  }
+
+  #root .field-box:has(> .icon-button):has(> svg) > .oc-sdk-input {
+    padding-right: 64px;
   }
 
   #root .suggestions {

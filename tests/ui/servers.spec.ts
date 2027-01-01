@@ -1,4 +1,4 @@
-import { copyFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, fill, open, pickFromMenu, press, screen, setup, test, toasts, trust } from './fixtures.ts';
 
@@ -155,6 +155,112 @@ test('a public key with no matching private key shows the message under the fiel
   await expect(page.getByTestId('server-form-keyPath-error')).toHaveText(
     'No private key matches this public key. Put the private key beside the public key, or choose the private key instead.',
   );
+});
+
+test('the Private key browse button chooses a key file anywhere on this computer', async ({ page }) => {
+  const { port, keyPath, home } = await setup(page);
+  const keys = join(home, 'keys-for-picker');
+  mkdirSync(join(keys, 'sub'), { recursive: true });
+  copyFileSync(keyPath, join(keys, 'my key'));
+  writeFileSync(join(keys, 'notes.txt'), 'not a key');
+  await page.goto('/');
+  await press(page, 'servers-add-button');
+  await page.getByTestId('server-form-key-browse-button').click();
+  const picker = page.getByTestId('server-form-key-picker');
+  await expect(picker).toBeVisible();
+  await expect(picker.getByTestId('key-picker-path')).toHaveText('~/.ssh');
+  await expect(picker.getByTestId('key-picker-list')).toBeVisible();
+  await press(page, 'key-picker-home-button');
+  await expect(picker.getByTestId('key-picker-path')).toHaveText('~');
+  await expect(picker.getByRole('button', { name: '.ssh', exact: true })).toBeVisible();
+  await picker.getByRole('button', { name: 'keys-for-picker', exact: true }).click();
+  await expect(picker.getByTestId('key-picker-path')).toHaveText('~/keys-for-picker');
+  await picker.getByRole('button', { name: 'sub', exact: true }).click();
+  await expect(picker.getByTestId('key-picker-path')).toHaveText('~/keys-for-picker/sub');
+  await expect(picker.getByTestId('key-picker-list')).toContainText('No files or folders here.');
+  await page.getByTestId('key-picker-up-button').click();
+  await expect(picker.getByTestId('key-picker-path')).toHaveText('~/keys-for-picker');
+  const notes = picker.getByRole('button', { name: 'notes.txt', exact: true });
+  const myKey = picker.getByRole('button', { name: 'my key', exact: true });
+  await notes.click();
+  await expect(notes).toHaveAttribute('aria-pressed', 'true');
+  await myKey.click();
+  await expect(myKey).toHaveAttribute('aria-pressed', 'true');
+  await expect(notes).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.getByTestId('server-form-key-picker-confirm-button').getByRole('button')).toBeEnabled();
+  await press(page, 'server-form-key-picker-cancel-button');
+  await expect(picker).toBeHidden();
+  await expect(page.getByTestId('server-form-keyPath-input')).toHaveValue('');
+
+  await page.getByTestId('server-form-key-browse-button').click();
+  await expect(picker).toBeVisible();
+  await expect(picker.getByTestId('key-picker-path')).toHaveText('~/.ssh');
+  await press(page, 'key-picker-home-button');
+  await expect(picker.getByTestId('key-picker-path')).toHaveText('~');
+  await picker.getByRole('button', { name: 'keys-for-picker', exact: true }).click();
+  await picker.getByRole('button', { name: 'my key', exact: true }).click();
+  await press(page, 'server-form-key-picker-confirm-button');
+  await expect(picker).toBeHidden();
+  await expect(page.getByTestId('server-form-keyPath-input')).toHaveValue('~/keys-for-picker/my key');
+
+  await page.getByTestId('server-form-key-browse-button').click();
+  await expect(picker.getByTestId('key-picker-path')).toHaveText('~/keys-for-picker');
+  await expect(picker.getByRole('button', { name: 'my key', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await press(page, 'server-form-key-picker-cancel-button');
+  await expect(picker).toBeHidden();
+  await expect(page.getByTestId('server-form-keyPath-input')).toHaveValue('~/keys-for-picker/my key');
+
+  await fill(page, { host: '127.0.0.1', port: String(port), user: 'deploy', name: 'browsed' });
+  await press(page, 'server-form-save-connect-button');
+  await trust(page);
+});
+
+test('a public key chosen with Browse resolves to its private key and asks for the passphrase', async ({ page }) => {
+  const { port, lockedKeyPath, home } = await setup(page);
+  const folder = join(home, 'pub-picker');
+  mkdirSync(folder, { recursive: true });
+  copyFileSync(lockedKeyPath, join(folder, 'locked'));
+  copyFileSync(`${lockedKeyPath}.pub`, join(folder, 'locked.pub'));
+  await page.goto('/');
+  await press(page, 'servers-add-button');
+  await fill(page, { host: '127.0.0.1', port: String(port), user: 'deploy', name: 'picked-pub-key' });
+  await page.getByTestId('server-form-key-browse-button').click();
+  const picker = page.getByTestId('server-form-key-picker');
+  await expect(picker).toBeVisible();
+  await press(page, 'key-picker-home-button');
+  await expect(picker.getByTestId('key-picker-path')).toHaveText('~');
+  await picker.getByRole('button', { name: 'pub-picker', exact: true }).click();
+  await picker.getByRole('button', { name: 'locked.pub', exact: true }).click();
+  await press(page, 'server-form-key-picker-confirm-button');
+  await expect(picker).toBeHidden();
+  await expect(page.getByTestId('server-form-keyPath-input')).toHaveValue('~/pub-picker/locked');
+  await expect(page.getByTestId('server-form-secret-input')).toBeVisible();
+  await fill(page, { secret: 'open sesame' });
+  await press(page, 'server-form-save-connect-button');
+  await trust(page);
+});
+
+test('a failed local key listing says why, cannot confirm, and Home recovers', async ({ page }) => {
+  await setup(page);
+  await page.goto('/');
+  await press(page, 'servers-add-button');
+  await page.route(
+    '**/service/local/files',
+    (route) =>
+      route.fulfill({
+        json: { status: 400, body: JSON.stringify({ error: { code: 'FAILED', message: 'There is no folder at /gone.' } }) },
+      }),
+    { times: 1 },
+  );
+  await page.getByTestId('server-form-key-browse-button').click();
+  const picker = page.getByTestId('server-form-key-picker');
+  await expect(picker.getByTestId('key-picker-error')).toHaveText('There is no folder at /gone.');
+  await expect(page.getByTestId('server-form-key-picker-confirm-button').getByRole('button')).toBeDisabled();
+  await press(page, 'key-picker-home-button');
+  await expect(picker.getByTestId('key-picker-path')).toHaveText('~');
+  await expect(picker.getByTestId('key-picker-error')).toHaveCount(0);
+  await expect(picker.getByRole('button', { name: '.ssh', exact: true })).toBeVisible();
+  await expect(page.getByTestId('server-form-key-picker-confirm-button').getByRole('button')).toBeDisabled();
 });
 
 test('a server moves between groups, and is removed after a question', async ({ page }) => {

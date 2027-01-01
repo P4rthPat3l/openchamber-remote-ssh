@@ -112,9 +112,13 @@ test('server list and form fit phones with touch-sized controls and fields', asy
     for (const label of await page.locator('.switch label').all()) {
       expect((await sizeOf(label)).height).toBeCloseTo(36, 0);
     }
-    for (const id of ['server-form-back-button', 'server-form-folder-browse-button']) {
+    for (const id of ['server-form-back-button', 'server-form-key-browse-button', 'server-form-folder-browse-button']) {
       expect((await sizeOf(page.getByTestId(id))).height).toBeCloseTo(36, 0);
     }
+    const keyInput = await sizeOf(page.getByTestId('server-form-keyPath-input'));
+    const keyBrowse = await sizeOf(page.getByTestId('server-form-key-browse-button'));
+    expect(keyBrowse.x).toBeGreaterThanOrEqual(keyInput.x);
+    expect(keyBrowse.x + keyBrowse.width).toBeLessThanOrEqual(keyInput.x + keyInput.width);
     for (const id of ['server-form-save-button', 'server-form-save-connect-button']) {
       expect((await sizeOf(page.getByTestId(id).getByRole('button'))).height).toBeCloseTo(36, 0);
     }
@@ -362,7 +366,7 @@ test('a held tap opens server and file menus without opening the row', async ({ 
   await expect(page.getByTestId('terminal')).toBeVisible();
 });
 
-test('phone dialogs for trust, folder picking and removal fit a 320 px phone', async ({ page }) => {
+test('phone dialogs for trust, folder and key picking, and removal fit a 320 px phone', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 568 });
   const { port, keyPath } = await setup(page);
   await page.goto('/');
@@ -403,6 +407,21 @@ test('phone dialogs for trust, folder picking and removal fit a 320 px phone', a
   const folder = page.getByTestId('folder-picker-folder-0');
   if (await folder.isVisible()) expect((await sizeOf(folder)).height).toBeCloseTo(44, 0);
   await tap(page, 'server-form-folder-picker-cancel-button');
+  await tap(page, 'server-form-key-browse-button');
+  const keyPicker = page.getByTestId('server-form-key-picker');
+  await expect(keyPicker).toBeVisible();
+  await expectFits(page, 320);
+  await dialogInside(page, 'server-form-key-picker', 320, 568);
+  await tap(page, 'key-picker-home-button');
+  await expect(keyPicker.getByTestId('key-picker-path')).toHaveText('~');
+  for (const id of ['key-picker-home-button', 'key-picker-ssh-button', 'key-picker-up-button', 'server-form-key-picker-cancel-button', 'server-form-key-picker-confirm-button']) {
+    expect((await sizeOf(page.getByTestId(id))).height).toBeCloseTo(36, 0);
+  }
+  const sshKeyFolder = keyPicker.getByRole('button', { name: '.ssh', exact: true });
+  await expect(sshKeyFolder).toBeVisible();
+  expect((await sizeOf(sshKeyFolder)).height).toBeCloseTo(44, 0);
+  await tap(page, 'server-form-key-picker-cancel-button');
+  await expect(keyPicker).toBeHidden();
   await tap(page, 'server-form-back-button');
   await expect(page.getByTestId('servers')).toBeVisible();
 });

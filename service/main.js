@@ -24797,6 +24797,7 @@ var fileSaveQuery = object({
 var terminalLogQuery = object({ server: string2().max(1000) });
 var localRequest = object({ folder: string2().nullable() });
 var localFolderRequest = object({ folder: string2().startsWith("/"), name: fileName });
+var localFilesRequest = object({ path: line.nullable() });
 var downloadRequest = object({ id, path: string2(), folder: string2().startsWith("/"), isReplacing: boolean2() });
 var transferRequest = object({ id });
 var keyRequest = object({ path: line });
@@ -27200,8 +27201,9 @@ function explain2(error, { user, host }, { verb, noun, path }) {
 // src/service/local.ts
 import { mkdir, readdir as readdir2, rm, stat as stat2, writeFile as writeFile2 } from "node:fs/promises";
 import { homedir as homedir3 } from "node:os";
-import { join as join5 } from "node:path";
+import { basename as basename2, dirname as dirname2, join as join5, resolve as resolve2 } from "node:path";
 var MAX_LOG = 32 * 1024 * 1024;
+var MAX_LOCAL_FILES = 1000;
 var names2 = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 var isFolder = (path) => stat2(path).then((stats) => stats.isDirectory(), () => false);
 function inTime(folder, work, limit = 4000) {
@@ -27274,6 +27276,65 @@ async function listLocal(asked) {
     return isShown ? entry.name : null;
   }));
   return { folder, folders: folders.filter((name) => name !== null).toSorted(names2.compare), downloads, home: homedir3() };
+}
+async function pathKind(path) {
+  const stats = await inTime(path, stat2(path), 2000).catch((error) => {
+    if (error instanceof ServiceError)
+      throw error;
+    return null;
+  });
+  if (stats?.isDirectory())
+    return "folder";
+  return stats?.isFile() ? "file" : null;
+}
+async function chooseLocalFolder(asked, home, fallback) {
+  const trimmed = asked?.trim() ?? "";
+  if (!trimmed)
+    return { folder: fallback, selected: null };
+  const full = trimmed === "~" ? home : resolve2(expandHome(trimmed));
+  const kind = await pathKind(full);
+  if (kind === "folder")
+    return { folder: full, selected: null };
+  if (kind === "file")
+    return { folder: dirname2(full), selected: basename2(full) };
+  const parent = dirname2(full);
+  if (parent !== full && await answersAsFolder(parent))
+    return { folder: parent, selected: null };
+  return { folder: fallback, selected: null };
+}
+async function listLocalFiles(asked) {
+  const home = homedir3();
+  const sshPath = join5(home, ".ssh");
+  const sshFolder = await answersAsFolder(sshPath) ? sshPath : null;
+  const { folder, selected: requested } = await chooseLocalFolder(asked, home, sshFolder ?? home);
+  const entries = await inTime(folder, readdir2(folder, { withFileTypes: true }).catch((error) => {
+    if (error.code === "EACCES" || error.code === "EPERM")
+      throw new ServiceError("FAILED", `You are not allowed to open ${folder}.`);
+    if (error.code === "ENOENT" || error.code === "ENOTDIR")
+      throw new ServiceError("FAILED", `There is no folder at ${folder}.`);
+    throw new ServiceError("FAILED", `Could not open ${folder}. ${messageOf(error)}`);
+  }));
+  const files = [];
+  const links = [];
+  for (const entry of entries) {
+    if (entry.isDirectory())
+      files.push({ name: entry.name, kind: "folder" });
+    else if (entry.isFile())
+      files.push({ name: entry.name, kind: "file" });
+    else if (entry.isSymbolicLink())
+      links.push(entry.name);
+  }
+  const linked = await Promise.all(links.map(async (name) => {
+    const path = join5(folder, name);
+    const kind = await inTime(path, stat2(path), 1500).then((stats) => stats.isDirectory() ? "folder" : stats.isFile() ? "file" : null).catch(() => null);
+    return kind ? { name, kind } : null;
+  }));
+  const all = [...files, ...linked.filter((entry) => entry !== null)].toSorted((one, other) => Number(one.kind === "file") - Number(other.kind === "file") || names2.compare(one.name, other.name));
+  const shown = all.slice(0, MAX_LOCAL_FILES);
+  const picked = requested !== null ? all.find((entry) => entry.kind === "file" && entry.name === requested) : undefined;
+  if (picked && !shown.includes(picked))
+    shown[shown.length - 1] = picked;
+  return { folder, entries: shown, more: all.length - shown.length, selected: picked?.name ?? null, home, sshFolder };
 }
 
 // src/service/probe.ts
@@ -28833,6 +28894,7 @@ var routes = new Map([
     return uploadPart(partQuery.parse(Object.fromEntries(query)), body);
   }],
   ["/local/list", (body) => listLocal(localRequest.parse(body).folder)],
+  ["/local/files", (body) => listLocalFiles(localFilesRequest.parse(body).path)],
   ["/local/folder", (body) => addFolder(localFolderRequest.parse(body))],
   ["/terminal/log", (body, query) => {
     if (!Buffer.isBuffer(body))
